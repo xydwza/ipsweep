@@ -7,6 +7,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed
+
+- Renamed the project to `ipsweep`, crate and binary alike. The previous
+  working name collided with an unrelated, well-known scanner, which made the
+  repository hard to find and easy to confuse.
+
+  The rename landed before the first release: there are no published crates, no
+  release artefacts and no tags under the old name, so nothing is broken for
+  anyone.
+
 ### Added
 
 - Sortable results table. Every column header (Status, IP, Hostname, Open ports,
