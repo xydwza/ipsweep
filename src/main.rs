@@ -14,6 +14,11 @@ fn main() -> eframe::Result<()> {
             .with_inner_size([1100.0, 720.0])
             .with_min_inner_size([820.0, 480.0])
             .with_title("ipsweep")
+            // Must match the desktop file name, `id.devzone.ipsweep.desktop`:
+            // GNOME on Wayland matches the running window to its entry by app
+            // id, and without this the icon shows in the menu but not on the
+            // window.
+            .with_app_id("id.devzone.ipsweep"),
         ..Default::default()
     };
     eframe::run_native(
