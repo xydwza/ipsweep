@@ -1,4 +1,4 @@
-# rustscan-gui
+# ipsweep
 
 A lightweight native-Rust TCP port scanner with a small egui desktop front end.
 Think "Angry IP Scanner, but pure Rust and cheap on CPU and RAM".
@@ -12,7 +12,7 @@ raw sockets, no ICMP.
 cargo build --release
 ```
 
-Binary: `target/release/rustscan-gui`. Needs a GPU/software OpenGL context
+Binary: `target/release/ipsweep`. Needs a GPU/software OpenGL context
 (`glow`); on Linux, X11 or Wayland.
 
 ## Use
@@ -30,7 +30,10 @@ Binary: `target/release/rustscan-gui`. Needs a GPU/software OpenGL context
    connections may be in flight at once.
 4. **Start / Stop** — Stop cancels promptly; it does not wait for the current
    scan to finish.
-5. **Export CSV / Export TXT** — writes `results.csv` / `results.txt` into the
+5. **Sort / filter** — click a column header to sort ascending, again to
+   reverse, a third time to clear. Tick **Only alive** to hide dead hosts.
+   Both change the table only, so exports still contain every scanned host.
+6. **Export CSV / Export TXT** — writes `results.csv` / `results.txt` into the
    current working directory. The status line shows the absolute path.
 
 The results table is virtualised: only visible rows are laid out, so a `/16`
@@ -82,6 +85,6 @@ Unit tests cover target parsing (CIDR, range, list, invalid, oversize) and
 port-spec parsing (list, range, invalid), plus CSV/TXT rendering. Engine tests
 use loopback only.
 
-## License
+## Licence
 
-MIT.
+MIT. See [LICENSE](LICENSE).
