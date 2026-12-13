@@ -57,6 +57,9 @@ pub struct ScanState {
     pub running: bool,
     pub started: Option<Instant>,
     pub ended: Option<Instant>,
+    /// Bumped on every row write. The UI re-sorts only when this changes, so
+    /// a running scan costs one sort per frame instead of one per result.
+    pub generation: u64,
 }
 
 impl ScanState {
@@ -100,6 +103,7 @@ pub fn new_state(targets: &[Ipv4Addr]) -> ScanState {
         running: true,
         started: Some(Instant::now()),
         ended: None,
+        generation: 0,
     }
 }
 
@@ -243,6 +247,7 @@ async fn scan_host(ctx: Arc<Ctx>, index: usize, ip: Ipv4Addr) {
             row.latency_ms = latency;
         }
         st.done += 1;
+        st.generation = st.generation.wrapping_add(1);
     }
 
     if alive {
@@ -269,6 +274,7 @@ async fn resolve_hostname(
     if let Some(row) = st.rows.get_mut(index) {
         row.hostname = Some(name);
     }
+    st.generation = st.generation.wrapping_add(1);
 }
 
 async fn probe(ip: Ipv4Addr, port: u16, timeout: Duration) -> Option<f32> {
