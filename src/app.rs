@@ -1223,6 +1223,33 @@ mod tests {
         assert_eq!(AUTO_SAVE_INTERVAL, Duration::from_secs(30));
     }
 
+    /// The README names the settings file, and eframe derives that directory
+    /// from the app id: `storage_dir(app_id)`, lowercased. So the documented
+    /// path is a function of `APP_ID`, and a change to either half would move
+    /// the file without the documentation noticing. Building the path here and
+    /// looking for it in the README is what stops the two drifting apart — the
+    /// README had already named a directory eframe never uses.
+    #[test]
+    fn the_documented_settings_path_is_derived_from_the_app_id() {
+        assert_eq!(crate::APP_ID, "id.devzone.ipsweep");
+        // eframe lowercases the app id to make the directory name.
+        let dir = crate::APP_ID.to_lowercase();
+        assert_eq!(dir, "id.devzone.ipsweep");
+        let documented = format!("~/.local/share/{dir}/app.ron");
+        assert_eq!(documented, "~/.local/share/id.devzone.ipsweep/app.ron");
+
+        let readme = include_str!("../README.md");
+        assert!(
+            readme.contains(&documented),
+            "README.md does not document {documented}"
+        );
+        // And the directory it used to name, which eframe never creates.
+        assert!(
+            !readme.contains("~/.local/share/ipsweep/app.ron"),
+            "README.md names a settings directory eframe does not use"
+        );
+    }
+
     #[test]
     fn csv_has_a_header_and_one_line_per_host() {
         let csv = to_csv(&sample());

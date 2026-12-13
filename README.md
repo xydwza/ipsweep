@@ -80,13 +80,18 @@ picked out of your own results.
 
 **Settings are remembered** between runs: Targets, the port preset, the custom
 port text, timeout, concurrency, the alive-only toggle, and the sort column and
-direction. They are stored by eframe under
-`~/.local/share/ipsweep/app.ron` — the same directory the vendor table is
-installed into. **Results are deliberately not saved** — a
-stale table that looks live is worse than an empty one, and the point of a scan
-is that its answer is current. The file is plain text, so it is treated as
-untrusted input: the timeout and concurrency are clamped to the ranges the
-widgets use, and a hand-edited zero cannot make every probe fail.
+direction. eframe writes them to `~/.local/share/id.devzone.ipsweep/app.ron` —
+that directory comes from the application id, `id.devzone.ipsweep`, so it is
+not the `~/.local/share/ipsweep/` the vendor table is installed into. The file
+is written every 30 seconds and on a clean close; an idle window keeps asking
+for a frame so that the periodic write actually happens, rather than only
+landing if you close the window properly.
+
+**Results are deliberately not saved** — a stale table that looks live is worse
+than an empty one, and the point of a scan is that its answer is current. The
+settings file is plain text, so it is treated as untrusted input: the timeout
+and concurrency are clamped to the ranges the widgets use, and a hand-edited
+zero cannot make every probe fail.
 
 The results table is virtualised: only visible rows are laid out, so a `/16`
 range scrolls without the UI stalling. Its columns are **Status, IP, Hostname,
@@ -315,9 +320,12 @@ Other known limits:
 - The hosts-per-second rate and the ETA are measured over the whole run, not
   over a moving window, so they are a little pessimistic after a slow start and
   never recover the estimate. They appear only after the first host finishes.
-- Settings are stored under `~/.local/share/ipsweep/app.ron`. They are not
-  portable between machines, and deleting the file resets them to the
-  first-launch defaults.
+- Settings are stored under `~/.local/share/id.devzone.ipsweep/app.ron`, a
+  directory eframe derives from the application id. They are not portable
+  between machines, and deleting the file resets them to the first-launch
+  defaults. They are written every 30 seconds and on a clean close, so a
+  process killed before either happens loses the changes made since the last
+  write.
 
 ## Tests
 
