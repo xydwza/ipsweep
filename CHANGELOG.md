@@ -7,6 +7,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.2.0] - 2026-12-13
+
+First public release. The name, the columns and the desktop integration are
+settled, so the project is published now rather than after more features.
+
 ### Changed
 
 - Renamed the project to `ipsweep`, crate and binary alike. The previous
@@ -20,13 +25,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - The desktop entry now declares a single main category, `Network`. It carried
   `Network;Security;Utility;`, and `desktop-file-validate` reported that a
   second main category can make the application appear twice in the menu.
+- The desktop entry's `Exec` is now plain `ipsweep`, not an absolute path. The
+  absolute path named the author's home directory in a published file and only
+  worked on the machine it was written on. The binary now has to be installed
+  into a directory on `PATH`; the README says so.
 
 ### Added
 
 - Sortable results table. Every column header (Status, IP, Hostname, Open ports,
-  Latency) is clickable: the first click sorts ascending, the second descending,
-  the third clears the sort back to natural order. The active column shows a
-  ▲ or ▼ marker.
+  MAC, Vendor, Latency) is clickable: the first click sorts ascending, the
+  second descending, the third clears the sort back to natural order. The active
+  column shows a ▲ or ▼ marker.
 - An "Only alive" toggle that hides dead rows. It changes the table only;
   Export CSV and Export TXT still contain every scanned host.
 - `ScanState::generation`, bumped on every result write, so the UI can tell

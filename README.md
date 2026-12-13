@@ -38,7 +38,8 @@ Binary: `target/release/ipsweep`. Needs a GPU/software OpenGL context
    current working directory. The status line shows the absolute path.
 
 The results table is virtualised: only visible rows are laid out, so a `/16`
-range scrolls without the UI stalling.
+range scrolls without the UI stalling. Its columns are **Status, IP, Hostname,
+Open ports, MAC, Vendor, Latency**, and every one of them is sortable.
 
 ### How "alive" is decided
 
@@ -156,18 +157,23 @@ update-desktop-database ~/.local/share/applications 2>/dev/null || true
 gtk-update-icon-cache -f -t ~/.local/share/icons/hicolor 2>/dev/null || true
 ```
 
+The binary must land in a directory on your `PATH`, because the desktop entry
+runs plain `ipsweep` rather than an absolute path — that is what makes the file
+portable and keeps a home directory out of a published repository. `~/.local/bin`
+is the usual choice; check it is on your `PATH` (`echo "$PATH"`), and if it is
+not, add it in your shell profile or install somewhere that already is.
+
 The vendor table goes under `~/.local/share/ipsweep/`, which the program looks
 for beside the binary's prefix. It is also found at `assets/mac-vendors.txt`
 when running from a checkout, and at `/usr/share/ipsweep/mac-vendors.txt` for a
 system-wide install. If none of them exists, the Vendor column stays empty and
 everything else works.
 
-`Exec` in the desktop file is the absolute path `~/.local/bin/ipsweep`, and the
-window's app id is `id.devzone.ipsweep` to match the file name. GNOME on
-Wayland matches a running window to its desktop entry by app id, so if the two
-disagree the icon appears in the menu but not on the window.
+The window's app id is `id.devzone.ipsweep`, to match the desktop file name.
+GNOME on Wayland matches a running window to its desktop entry by app id, so if
+the two disagree the icon appears in the menu but not on the window.
 
-## Limitations (v0.1.0)
+## Limitations (v0.2.0)
 
 Explicitly not implemented, by design:
 
