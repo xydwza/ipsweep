@@ -6,6 +6,6 @@ Comment=Scan hosts and TCP ports on a local network
 Exec=/home/xydwz/.local/bin/ipsweep
 Icon=ipsweep
 Terminal=false
-Categories=Network;Security;Utility;
+Categories=Network;
 Keywords=network;scanner;port;scan;ip;lan;tcp;ping;
 StartupWMClass=id.devzone.ipsweep

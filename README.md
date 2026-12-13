@@ -94,6 +94,54 @@ the same 16 permits reverse DNS uses, so name resolution cannot starve the port
 scan. mDNS waits about 700 ms and NetBIOS about 1000 ms, and Stop interrupts
 either immediately.
 
+### How the MAC address and its vendor are decided
+
+**MAC.** Read from the kernel neighbour table, `/proc/net/arp`, which is
+world-readable. No root, no raw sockets, and no ARP requests of our own: the
+TCP connections the scan is already making are what create the entries. A
+hardware address of `00:00:00:00:00:00` is the kernel's placeholder for an
+entry still being resolved, so it is treated as no address, and so is any row
+without the `ATF_COM` flag.
+
+The table is re-read at most every 250 ms rather than once per completed host,
+because re-reading it per host would be quadratic on the `/16` this scanner is
+meant to handle.
+
+**Vendor.** Looked up in `assets/mac-vendors.txt`, a copy of the IEEE OUI
+registry that ships with the program. The application reads it from disk and
+**never makes a network request** to resolve a vendor — a scanner is most
+useful on exactly the networks that have no internet. The table is parsed on
+first use, so a session that finds no MAC address never reads it at all; if the
+file is missing, the Vendor column simply stays empty and the scan is
+unaffected.
+
+The table holds three registries: MA-L (6 hex digits), MA-M (7) and MA-S (9).
+A MAC carries all twelve hex digits, so the longest assignment that the whole
+address falls inside wins. That matters: a sub-block covers a sixteenth or a
+four-thousandth of its parent block, and a neighbour elsewhere in the parent
+block must not inherit it.
+
+To refresh it:
+
+```sh
+./tools/update-mac-vendors.sh
+```
+
+The script downloads the three IEEE CSVs, trims them, sorts them by prefix and
+rewrites `assets/mac-vendors.txt`. It is idempotent and prints the number of
+prefixes it wrote. The file is committed, so a normal build needs no network.
+
+**Layer-2 caveat.** A MAC address is only visible for a host on the **same
+layer-2 segment**. With a router in between, the entry in your neighbour table
+is the router's MAC, and hosts behind it have no entry at all. That is why the
+MAC and Vendor columns are empty for routed targets: expected, not a failure.
+It also means a MAC can mislead — the entry for a host one hop away is the
+router, and a host reached over a VPN or a tunnel has none.
+
+Locally administered addresses (the second-least-significant bit of the first
+octet set) have no IEEE assignment by design, so a device using a randomised
+MAC shows an address with no vendor.
+
 ## Install for the current user
 
 No sudo, home directory only:
@@ -103,9 +151,16 @@ cargo build --release
 install -Dm755 target/release/ipsweep ~/.local/bin/ipsweep
 install -Dm644 id.devzone.ipsweep.desktop ~/.local/share/applications/id.devzone.ipsweep.desktop
 install -Dm644 assets/ipsweep.svg ~/.local/share/icons/hicolor/scalable/apps/ipsweep.svg
+install -Dm644 assets/mac-vendors.txt ~/.local/share/ipsweep/mac-vendors.txt
 update-desktop-database ~/.local/share/applications 2>/dev/null || true
 gtk-update-icon-cache -f -t ~/.local/share/icons/hicolor 2>/dev/null || true
 ```
+
+The vendor table goes under `~/.local/share/ipsweep/`, which the program looks
+for beside the binary's prefix. It is also found at `assets/mac-vendors.txt`
+when running from a checkout, and at `/usr/share/ipsweep/mac-vendors.txt` for a
+system-wide install. If none of them exists, the Vendor column stays empty and
+everything else works.
 
 `Exec` in the desktop file is the absolute path `~/.local/bin/ipsweep`, and the
 window's app id is `id.devzone.ipsweep` to match the file name. GNOME on
@@ -116,7 +171,9 @@ disagree the icon appears in the menu but not on the window.
 
 Explicitly not implemented, by design:
 
-- No MAC address or vendor lookup, and no ARP.
+- No ARP requests of our own, and no MAC vendor lookup over the network. MACs
+  come from the kernel neighbour table, which only knows hosts on the same
+  layer-2 segment.
 - No UDP scanning.
 - No ICMP-based traceroute or TTL reporting. ICMP is used only for host
   discovery, and only for an echo reply; nothing else is read from the packet.
@@ -150,6 +207,12 @@ Other known limits:
 - Names are only looked up for hosts that answered. A dead host stays unnamed,
   which is also the reason the Hostname column is often empty on a first scan
   of a foreign network.
+- MAC addresses are only known for hosts on the same layer-2 segment, so the
+  column is empty for every routed target. Where a router is in the path, the
+  address shown is the router's, not the host's.
+- The vendor table is a snapshot of the IEEE registry taken when
+  `tools/update-mac-vendors.sh` was last run. A recently assigned prefix, or a
+  device using a randomised locally-administered MAC, shows no vendor.
 
 ## Tests
 
@@ -160,7 +223,8 @@ cargo test
 Unit tests cover target parsing (CIDR, range, list, invalid, oversize) and
 port-spec parsing (list, range, invalid), plus CSV/TXT rendering. Name tests
 feed synthetic mDNS and NBSTAT packets, including compression pointers, a
-pointer loop and truncated replies. Engine tests use loopback only.
+pointer loop and truncated replies. MAC tests feed synthetic neighbour tables,
+and vendor tests a synthetic registry. Engine tests use loopback only.
 
 ## Licence
 

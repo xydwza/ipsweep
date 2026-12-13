@@ -17,6 +17,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   release artefacts and no tags under the old name, so nothing is broken for
   anyone.
 
+- The desktop entry now declares a single main category, `Network`. It carried
+  `Network;Security;Utility;`, and `desktop-file-validate` reported that a
+  second main category can make the application appear twice in the menu.
+
 ### Added
 
 - Sortable results table. Every column header (Status, IP, Hostname, Open ports,
@@ -58,6 +62,20 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `id.devzone.ipsweep` to match the desktop file name: GNOME on Wayland matches
   a running window to its entry by app id, and without this the icon shows in
   the menu but not on the window.
+- MAC address and MAC vendor columns, so the table carries the same
+  identification Angry IP Scanner does. The MAC is read from the kernel
+  neighbour table, `/proc/net/arp`, which needs no root and no ARP request of
+  our own: the TCP connections the scan already makes are what create the
+  entries. The table is re-read at most every 250 ms, because re-reading it per
+  completed host would be quadratic on a `/16`.
+
+  The vendor comes from `assets/mac-vendors.txt`, a committed trim of the IEEE
+  OUI registry covering MA-L, MA-M and MA-S. It is parsed on first use, and the
+  application never makes a network request to resolve a vendor. A missing file
+  leaves the column empty and the scan unaffected.
+- `tools/update-mac-vendors.sh`, which downloads the three IEEE CSVs and
+  rewrites `assets/mac-vendors.txt` sorted by prefix. Run by hand; the result is
+  committed, so a build needs no network.
 
 ### Notes
 
@@ -70,9 +88,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   counts as a ping answer: surge-ping also delivers ICMP errors from routers on
   the path, and those say nothing about the target being up.
 - Sorting compares values, not text: IPs numerically, status by alive/dead,
-  ports by count and then lowest port, latency numerically, hostnames
-  case-insensitively. Rows with no value (no latency, no hostname) always sort
-  last, in both directions.
+  ports by count and then lowest port, latency numerically, MACs by address,
+  hostnames and vendor names case-insensitively. Rows with no value (no
+  latency, no hostname, no MAC, no vendor) always sort last, in both
+  directions.
+- The MAC and vendor columns are empty for routed targets. A MAC is only
+  visible on the same layer-2 segment, and where a router is in the path the
+  address shown is the router's.
 - The display order is an index vector rebuilt at most once per frame, so the
   table stays virtualised and a /16 range does not re-sort per row.
 
