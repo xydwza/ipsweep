@@ -1,20 +1,28 @@
 [package]
 name = "ipsweep"
-version = "0.2.0"
+version = "0.3.0"
 edition = "2024"
 description = "A lightweight native-Rust TCP port scanner with an egui front end"
 license = "MIT"
 
 [dependencies]
-# Pure-Rust GUI. No GTK, no webview.
+# Pure-Rust GUI. No GTK, no webview. `persistence` brings eframe's own storage
+# (a file under ~/.local/share) so the settings survive a restart.
 eframe = { version = "0.38", default-features = false, features = [
     "default_fonts",
     "glow",
+    "persistence",
     "x11",
     "wayland",
 ] }
 egui = "0.38"
 egui_extras = { version = "0.38", default-features = false }
+
+# The persisted settings, through eframe's `get_value`/`set_value`. Both serde
+# and ron are already in the tree under eframe's `persistence` feature, so this
+# adds no build to the dependency graph — only a name for what is already
+# there.
+serde = { version = "1", features = ["derive"] }
 
 # Async runtime for the scan engine.
 tokio = { version = "1", features = [

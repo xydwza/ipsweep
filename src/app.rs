@@ -2,6 +2,7 @@
 //! reads the shared state and renders it.
 
 use std::cmp::Ordering;
+use std::net::Ipv4Addr;
 use std::path::PathBuf;
 use std::sync::{Arc, RwLock};
 use std::time::Duration;
@@ -10,16 +11,54 @@ use egui_extras::{Column, TableBuilder};
 use tokio::sync::watch;
 
 use crate::engine::{self, HostRow, ScanConfig, ScanState, Status};
+use crate::glyphs;
 use crate::mac;
+use crate::netif;
 use crate::ports::{self, Preset};
 use crate::targets;
+use crate::vendors;
+use crate::wol;
 
 const ROW_HEIGHT: f32 = 20.0;
 /// Longest port list rendered in a cell before we summarise it. Keeps a
 /// 65535-port scan from rebuilding a huge string every frame.
 const MAX_PORTS_SHOWN: usize = 40;
 
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+/// Every non-ASCII codepoint allowed to appear in this file, and the bundled
+/// face that provides it.
+///
+/// egui's Proportional family chain is Ubuntu-Light, NotoEmoji, emoji-icon-font;
+/// its Monospace chain is Hack, Ubuntu-Light, NotoEmoji, emoji-icon-font. A
+/// codepoint carried by Ubuntu-Light therefore renders in a proportional label
+/// and in a monospace cell alike, which is what makes the entries below safe
+/// everywhere. Anything not listed must be painted (see `glyphs`) rather than
+/// typed: the sort arrows used to be U+25B2 and U+25BC, which only Hack has,
+/// and they showed as tofu boxes in the header.
+///
+/// Verified by parsing the cmap tables of the bundled TTFs, not by trusting a
+/// table in a book. `no_glyph_in_this_file_is_missing_from_the_bundled_faces`
+/// holds this file to the list.
+#[cfg(test)]
+const SAFE_GLYPHS: &[(char, &str)] = &[
+    // Ubuntu-Light, and Hack. "Still resolving" in the status column, the
+    // hostname placeholder, and "scanning…".
+    ('…', "Ubuntu-Light"),
+    // Ubuntu-Light, and Hack. The em dash in the ICMP-unavailable warning.
+    ('—', "Ubuntu-Light"),
+];
+
+/// The faces epaint_default_fonts 0.38 bundles, under the names egui knows
+/// them by.
+#[cfg(test)]
+const BUNDLED_FACES: &[&str] = &[
+    "Ubuntu-Light",
+    "Hack",
+    "NotoEmoji",
+    "emoji-icon-font",
+    "egui-icons",
+];
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug, serde::Serialize, serde::Deserialize)]
 pub enum SortColumn {
     Status,
     Ip,
@@ -42,7 +81,7 @@ impl SortColumn {
     ];
 }
 
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+#[derive(Clone, Copy, PartialEq, Eq, Debug, serde::Serialize, serde::Deserialize)]
 pub enum SortDir {
     Asc,
     Desc,
@@ -50,10 +89,13 @@ pub enum SortDir {
 
 /// What the cached display order was built from. Compared once per frame so
 /// the order is rebuilt only when one of these actually moved.
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 struct OrderKey {
     sort: Option<(SortColumn, SortDir)>,
     alive_only: bool,
+    /// The filter text, folded, so a keystroke that only changes the case of
+    /// what is already there does not rebuild the order.
+    search: String,
     generation: u64,
     rows: usize,
 }
@@ -88,12 +130,21 @@ pub fn compare(col: SortColumn, dir: SortDir, a: &HostRow, b: &HostRow) -> Order
             // Fixed-width hex, so byte order is address order.
             (Some(x), Some(y)) => x.cmp(&y),
         },
-        SortColumn::Vendor => match (non_empty(a.vendor), non_empty(b.vendor)) {
-            (None, None) => Ordering::Equal,
-            (None, Some(_)) => return Ordering::Greater,
-            (Some(_), None) => return Ordering::Less,
-            (Some(x), Some(y)) => x.to_lowercase().cmp(&y.to_lowercase()),
-        },
+        SortColumn::Vendor => {
+            // Only a real vendor name sorts by name. Empty, `randomized` and
+            // `unknown` carry no name, so they are pinned last like any other
+            // missing value.
+            let cell = |r: &HostRow| vendors::cell(r.mac.as_ref(), r.vendor);
+            match (
+                vendors::is_name(cell(a)).then(|| cell(a)),
+                vendors::is_name(cell(b)).then(|| cell(b)),
+            ) {
+                (None, None) => Ordering::Equal,
+                (None, Some(_)) => return Ordering::Greater,
+                (Some(_), None) => return Ordering::Less,
+                (Some(x), Some(y)) => x.to_lowercase().cmp(&y.to_lowercase()),
+            }
+        }
         SortColumn::Latency => match (a.latency_ms, b.latency_ms) {
             (None, None) => Ordering::Equal,
             (None, Some(_)) => return Ordering::Greater,
@@ -131,9 +182,12 @@ pub fn build_order(
     rows: &[HostRow],
     sort: Option<(SortColumn, SortDir)>,
     alive_only: bool,
+    search: &str,
 ) -> Vec<usize> {
+    let needle = search.trim().to_lowercase();
     let mut order: Vec<usize> = (0..rows.len())
         .filter(|&i| !alive_only || rows[i].status == Status::Alive)
+        .filter(|&i| matches(&rows[i], &needle))
         .collect();
     if let Some((col, dir)) = sort {
         // Stable, so rows with equal keys keep their natural (address) order.
@@ -141,6 +195,86 @@ pub fn build_order(
     }
     order
 }
+
+/// Whether a row matches the search box, which filters on every field the
+/// table shows: a search works without knowing which column holds the answer.
+///
+/// `needle` must already be trimmed and lowercased, so the fold happens once
+/// per rebuild instead of once per row.
+///
+/// shortcut: the haystack is built per row, so a /16 with a search term costs
+/// one small allocation per row per rebuild. Rebuilds happen per result batch,
+/// not per frame; if it ever shows up in a profile, lowercase the fields into
+/// a reusable buffer instead.
+pub fn matches(r: &HostRow, needle: &str) -> bool {
+    if needle.is_empty() {
+        return true;
+    }
+    let haystack = format!(
+        "{} {} {} {} {} {}",
+        r.ip,
+        r.hostname.as_deref().unwrap_or(""),
+        r.mac.as_ref().map(mac::text).unwrap_or_default(),
+        vendors::cell(r.mac.as_ref(), r.vendor),
+        status_text(r.status),
+        ports_text(&r.open_ports),
+    );
+    haystack.to_lowercase().contains(needle)
+}
+
+/// Hosts per second so far, and the time left at that rate.
+///
+/// Both are `None` until at least one host has completed: a rate needs a
+/// measurement, and a number invented from zero hosts would be a guess printed
+/// as a fact. The elapsed time is guarded the same way, so a clock that has not
+/// moved cannot divide by zero.
+pub fn rate_and_eta(
+    done: usize,
+    total: usize,
+    elapsed: Duration,
+) -> (Option<f32>, Option<Duration>) {
+    let secs = elapsed.as_secs_f32();
+    if done == 0 || secs <= 0.0 {
+        return (None, None);
+    }
+    let rate = done as f32 / secs;
+    let left = total.saturating_sub(done) as f32;
+    // `Duration::from_secs_f32` panics on a negative or non-finite value, so
+    // the guard is load-bearing, not decoration.
+    let eta = (rate.is_finite() && rate > 0.0).then(|| Duration::from_secs_f32(left / rate));
+    (Some(rate), eta)
+}
+
+/// A remaining time a person can read at a glance. ASCII only.
+fn eta_text(d: Duration) -> String {
+    let secs = d.as_secs();
+    if secs >= 3600 {
+        format!("{}h{:02}m", secs / 3600, (secs % 3600) / 60)
+    } else if secs >= 60 {
+        format!("{}m{:02}s", secs / 60, secs % 60)
+    } else {
+        format!("{secs}s")
+    }
+}
+
+/// The settings that survive a restart.
+///
+/// Results deliberately do not: a stale table that looks live is worse than an
+/// empty one, and the whole point of a scan is that its answer is current.
+#[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct Settings {
+    pub targets: String,
+    pub preset: Preset,
+    pub custom_ports: String,
+    pub timeout_ms: u64,
+    pub concurrency: usize,
+    pub alive_only: bool,
+    pub sort: Option<(SortColumn, SortDir)>,
+}
+
+/// One blob rather than a key per field, so a partial write cannot leave the
+/// settings disagreeing with each other.
+pub const SETTINGS_KEY: &str = "settings";
 
 pub struct App {
     rt: tokio::runtime::Runtime,
@@ -157,6 +291,13 @@ pub struct App {
     /// None = natural order (the sorted address order the engine produces).
     sort: Option<(SortColumn, SortDir)>,
     alive_only: bool,
+    /// Filter text. Like the sort and the alive-only toggle it changes the
+    /// table only: the exports keep every scanned host.
+    search: String,
+    /// The interfaces the picker offers, the default route's first. Read once
+    /// at startup: an interface list does not change while a window is open,
+    /// and re-reading it every frame would be pure I/O.
+    ifaces: Vec<(netif::Iface, bool)>,
     /// Indices into `ScanState::rows`, in display order. Virtualised rendering
     /// walks this instead of the rows, so the table never copies row data.
     order: Vec<usize>,
@@ -171,6 +312,33 @@ impl App {
     pub fn new(cc: &eframe::CreationContext<'_>) -> Self {
         cc.egui_ctx.set_theme(egui::Theme::Dark);
 
+        let saved = cc
+            .storage
+            .and_then(|storage| eframe::get_value::<Settings>(storage, SETTINGS_KEY));
+
+        let mut app = Self::bare(netif::local());
+        match saved {
+            Some(saved) => app.apply(saved),
+            // First launch: the network this machine is on is almost always
+            // the one wanted. This is only ever a prefill — anything already
+            // typed is in the saved settings and wins. With no interfaces to
+            // read, the field stays empty and `netif::local` has logged why.
+            None => app.target_input = netif::default_cidr(&app.ifaces).unwrap_or_default(),
+        }
+        app
+    }
+
+    /// A bare application for the tests: no window, no storage, and no
+    /// interface enumeration, so a test never depends on this machine's
+    /// network setup.
+    #[cfg(test)]
+    fn new_for_test() -> Self {
+        Self::bare(Vec::new())
+    }
+
+    /// An application with nothing loaded yet: no saved settings applied, no
+    /// targets, and no interface list unless one is handed in.
+    fn bare(ifaces: Vec<(netif::Iface, bool)>) -> Self {
         let rt = tokio::runtime::Builder::new_multi_thread()
             // Two workers is plenty: the work is I/O bound and every
             // connection is bounded by a semaphore.
@@ -184,17 +352,47 @@ impl App {
             state: Arc::new(RwLock::new(ScanState::default())),
             cancel_tx: watch::channel(false).0,
             scan_task: None,
-            target_input: "127.0.0.1".to_string(),
+            target_input: String::new(),
             preset: Preset::Common,
             custom_ports: "22,80,443".to_string(),
             timeout_ms: 1000,
             concurrency: 200,
             sort: None,
             alive_only: false,
+            search: String::new(),
             order: Vec::new(),
             order_key: None,
+            ifaces,
             message: None,
         }
+    }
+
+    /// The settings as they are now, for `save`.
+    fn settings(&self) -> Settings {
+        Settings {
+            targets: self.target_input.clone(),
+            preset: self.preset,
+            custom_ports: self.custom_ports.clone(),
+            timeout_ms: self.timeout_ms,
+            concurrency: self.concurrency,
+            alive_only: self.alive_only,
+            sort: self.sort,
+        }
+    }
+
+    /// Adopt saved settings.
+    ///
+    /// The numbers are clamped to the same ranges the widgets use: the stored
+    /// file is plain text a user can edit, so it is a trust boundary like any
+    /// other, and a zero timeout would otherwise mean every probe fails.
+    fn apply(&mut self, saved: Settings) {
+        self.target_input = saved.targets;
+        self.preset = saved.preset;
+        self.custom_ports = saved.custom_ports;
+        self.timeout_ms = saved.timeout_ms.clamp(50, 60_000);
+        self.concurrency = saved.concurrency.clamp(1, 4096);
+        self.alive_only = saved.alive_only;
+        self.sort = saved.sort;
     }
 
     fn build_config(&self) -> Result<ScanConfig, String> {
@@ -267,6 +465,25 @@ impl App {
 
         ui.horizontal(|ui| {
             ui.strong("Targets");
+            // A picker, not a mode: the text field stays the source of truth,
+            // so choosing an interface is only a shortcut for typing its CIDR.
+            let mut chosen = None;
+            if !self.ifaces.is_empty() {
+                egui::ComboBox::from_id_salt("iface")
+                    .selected_text("interface")
+                    .width(240.0)
+                    .show_ui(ui, |ui| {
+                        for (iface, is_default) in &self.ifaces {
+                            let label = netif::picker_label(iface, *is_default);
+                            if ui.selectable_label(false, label).clicked() {
+                                chosen = Some(iface.cidr());
+                            }
+                        }
+                    });
+            }
+            if let Some(cidr) = chosen {
+                self.target_input = cidr;
+            }
             ui.add(
                 egui::TextEdit::singleline(&mut self.target_input)
                     .hint_text("192.168.1.0/24   or   192.168.1.1-254   or   10.0.0.1, 10.0.0.5")
@@ -298,23 +515,32 @@ impl App {
             );
             ui.label("Concurrency");
             ui.add(egui::DragValue::new(&mut self.concurrency).range(1..=4096));
-        });
-        ui.horizontal(|ui| {
-            if ui
-                .add_enabled(!running, egui::Button::new("▶ Start"))
-                .clicked()
-            {
-                self.start();
-            }
-            if ui
-                .add_enabled(running, egui::Button::new("■ Stop"))
-                .clicked()
-            {
-                self.stop();
-            }
             ui.separator();
             ui.checkbox(&mut self.alive_only, "Only alive")
                 .on_hover_text("Hide dead hosts. Exports still contain everything.");
+            ui.separator();
+            ui.label("Search");
+            ui.add(
+                egui::TextEdit::singleline(&mut self.search)
+                    .hint_text("ip, name, mac, vendor, port")
+                    .desired_width(200.0),
+            )
+            .on_hover_text(
+                "Filter the table by substring, case-insensitively, across every \
+                 column. Like the sort and the alive-only toggle it changes the \
+                 table only: the exports keep every scanned host.",
+            );
+            if !self.search.is_empty() && ui.button("Clear").clicked() {
+                self.search.clear();
+            }
+        });
+        ui.horizontal(|ui| {
+            if glyphs::icon_button(ui, !running, glyphs::Icon::Up, "Start").clicked() {
+                self.start();
+            }
+            if glyphs::icon_button(ui, running, glyphs::Icon::Cross, "Stop").clicked() {
+                self.stop();
+            }
             ui.separator();
             if ui.button("Export CSV").clicked() {
                 self.export("csv");
@@ -349,6 +575,19 @@ impl App {
                     .text(format!("{done}/{total}")),
             );
             ui.label(format!("{:.1}s", st.elapsed().as_secs_f32()));
+            let (rate, eta) = rate_and_eta(done, total, st.elapsed());
+            if let Some(rate) = rate {
+                ui.separator();
+                ui.label(format!("{rate:.1}/s"));
+            }
+            // An estimate is only shown while there is something left to
+            // estimate; a "0s left" on a finished scan is noise.
+            if st.running
+                && let Some(eta) = eta
+            {
+                ui.separator();
+                ui.label(format!("{} left", eta_text(eta)));
+            }
             ui.separator();
             ui.label(format!("alive {}", st.alive_count()));
             ui.separator();
@@ -385,6 +624,12 @@ impl App {
         let state = Arc::clone(&self.state);
         let st = state.read().unwrap();
         self.refresh_order(&st);
+        // Cloned for the row menu, which cannot borrow `ui` from inside the
+        // table body. A `Context` is an `Arc` handle, not a copy of anything.
+        let ctx = ui.ctx().clone();
+        // Collected rather than acted on: the row closure already borrows
+        // `self.order`, and the actions need `self` mutably.
+        let mut pending: Option<(RowAction, HostRow)> = None;
 
         let empty_msg = if st.rows.is_empty() {
             "no results yet — enter targets and press Start"
@@ -405,14 +650,18 @@ impl App {
             .header(22.0, |mut header| {
                 for (col, title) in SortColumn::ALL {
                     header.col(|ui| {
-                        let label = header_label(title, col, self.sort);
-                        if ui
-                            .add(egui::Button::new(label).frame(false))
+                        let clicked = ui
+                            .add(egui::Button::new(title).frame(false))
                             .on_hover_text(
                                 "Click to sort, click again to reverse, a third time to clear",
                             )
-                            .clicked()
-                        {
+                            .clicked();
+                        // Painted, not appended to the title: the title's
+                        // baseline is the same sorted or not.
+                        if let Some(up) = marker_direction(col, self.sort) {
+                            glyphs::marker(ui, up);
+                        }
+                        if clicked {
                             self.toggle_sort(col);
                         }
                     });
@@ -453,7 +702,7 @@ impl App {
                         ui.monospace(r.mac.as_ref().map(mac::text).unwrap_or_default());
                     });
                     row.col(|ui| {
-                        ui.label(r.vendor.unwrap_or(""));
+                        ui.label(vendors::cell(r.mac.as_ref(), r.vendor));
                     });
                     row.col(|ui| match r.latency_ms {
                         Some(ms) => {
@@ -463,8 +712,71 @@ impl App {
                             ui.label("");
                         }
                     });
+                    if let Some(action) = row_menu(&row.response(), r) {
+                        pending = Some((action, r.clone()));
+                    }
                 });
             });
+
+        if let Some((action, row)) = pending {
+            self.apply_row_action(&ctx, action, &row);
+        }
+    }
+
+    /// Do what the row's context menu asked for.
+    fn apply_row_action(&mut self, ctx: &egui::Context, action: RowAction, row: &HostRow) {
+        match action {
+            RowAction::CopyIp => ctx.copy_text(row.ip.to_string()),
+            RowAction::CopyMac => {
+                if let Some(text) = row.mac.as_ref().map(mac::text) {
+                    ctx.copy_text(text);
+                }
+            }
+            RowAction::CopyHostname => {
+                if let Some(name) = non_empty(row.hostname.as_deref()) {
+                    ctx.copy_text(name.to_string());
+                }
+            }
+            RowAction::OpenInBrowser => self.open_in_browser(row.ip),
+            RowAction::WakeOnLan => self.wake(row),
+            RowAction::ScanOnly => {
+                self.target_input = row.ip.to_string();
+                self.message = Some((format!("targets set to {}", row.ip), false));
+            }
+        }
+    }
+
+    /// Hand `http://<ip>` to the desktop's opener.
+    ///
+    /// No dependency for this: `xdg-open` is the convention on Linux, and
+    /// starting a browser is not something a scanner should be clever about.
+    /// Its output is discarded so a missing browser cannot scribble on the
+    /// terminal.
+    fn open_in_browser(&mut self, ip: Ipv4Addr) {
+        let url = format!("http://{ip}");
+        let spawned = std::process::Command::new("xdg-open")
+            .arg(&url)
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn();
+        self.message = match spawned {
+            Ok(_) => Some((format!("opened {url}"), false)),
+            Err(e) => Some((format!("could not open {url}: {e}"), true)),
+        };
+    }
+
+    /// Wake a host with the magic packet.
+    fn wake(&mut self, row: &HostRow) {
+        let Some(mac) = row.mac.as_ref() else {
+            return;
+        };
+        self.message = match wol::send(mac, row.ip) {
+            Ok(()) => Some((
+                format!("sent the magic packet to {}", mac::text(mac)),
+                false,
+            )),
+            Err(e) => Some((format!("Wake-on-LAN failed: {e}"), true)),
+        };
     }
 
     /// Ascending, then descending, then back to natural order.
@@ -478,19 +790,36 @@ impl App {
         let key = OrderKey {
             sort: self.sort,
             alive_only: self.alive_only,
+            search: self.search.trim().to_lowercase(),
             generation: st.generation,
             rows: st.rows.len(),
         };
-        if self.order_key == Some(key) {
+        if self.order_key.as_ref() == Some(&key) {
             return;
         }
-        self.order = build_order(&st.rows, self.sort, self.alive_only);
+        self.order = build_order(&st.rows, self.sort, self.alive_only, &self.search);
         self.order_key = Some(key);
     }
 }
 
 impl eframe::App for App {
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
+        self.frame(ui);
+    }
+
+    /// Called by eframe periodically and on the way out. Only the settings:
+    /// see `Settings` for why the results are not kept.
+    fn save(&mut self, storage: &mut dyn eframe::Storage) {
+        eframe::set_value(storage, SETTINGS_KEY, &self.settings());
+    }
+}
+
+impl App {
+    /// One whole frame, minus the `eframe::Frame` this does not need.
+    ///
+    /// Split out so the tests can draw a full frame — controls, progress and
+    /// table — in a headless egui context.
+    fn frame(&mut self, ui: &mut egui::Ui) {
         egui::Panel::top("controls").show(ui, |ui| {
             ui.add_space(4.0);
             self.controls(ui);
@@ -525,11 +854,75 @@ pub fn next_sort(
     }
 }
 
-fn header_label(title: &str, col: SortColumn, sort: Option<(SortColumn, SortDir)>) -> String {
+/// What a result row's context menu can do.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum RowAction {
+    CopyIp,
+    CopyMac,
+    CopyHostname,
+    OpenInBrowser,
+    WakeOnLan,
+    ScanOnly,
+}
+
+/// The right-click menu on a result row.
+///
+/// An entry whose data is missing is disabled, not hidden: the menu keeps the
+/// same shape every time, so a user can see that Wake-on-LAN exists and why it
+/// is not available on this row, instead of wondering where it went.
+fn row_menu(response: &egui::Response, r: &HostRow) -> Option<RowAction> {
+    let mut action = None;
+    let has_mac = r.mac.is_some();
+    let has_name = non_empty(r.hostname.as_deref()).is_some();
+    response.context_menu(|ui| {
+        if ui.button("Copy IP").clicked() {
+            action = Some(RowAction::CopyIp);
+            ui.close();
+        }
+        if ui
+            .add_enabled(has_mac, egui::Button::new("Copy MAC"))
+            .clicked()
+        {
+            action = Some(RowAction::CopyMac);
+            ui.close();
+        }
+        if ui
+            .add_enabled(has_name, egui::Button::new("Copy hostname"))
+            .clicked()
+        {
+            action = Some(RowAction::CopyHostname);
+            ui.close();
+        }
+        if ui.button("Open in browser").clicked() {
+            action = Some(RowAction::OpenInBrowser);
+            ui.close();
+        }
+        if ui
+            .add_enabled(has_mac, egui::Button::new("Wake-on-LAN"))
+            .on_hover_text(
+                "Send the magic packet to 255.255.255.255:9 and to the host. \
+                 Needs a MAC, and the host has to be configured to wake.",
+            )
+            .clicked()
+        {
+            action = Some(RowAction::WakeOnLan);
+            ui.close();
+        }
+        ui.separator();
+        if ui.button("Scan only this host").clicked() {
+            action = Some(RowAction::ScanOnly);
+            ui.close();
+        }
+    });
+    action
+}
+
+/// Which way the sort marker on `col` points, if it is the active column.
+fn marker_direction(col: SortColumn, sort: Option<(SortColumn, SortDir)>) -> Option<bool> {
     match sort {
-        Some((c, SortDir::Asc)) if c == col => format!("{title} ▲"),
-        Some((c, SortDir::Desc)) if c == col => format!("{title} ▼"),
-        _ => title.to_string(),
+        Some((c, SortDir::Asc)) if c == col => Some(true),
+        Some((c, SortDir::Desc)) if c == col => Some(false),
+        _ => None,
     }
 }
 
@@ -589,7 +982,7 @@ fn to_csv(st: &ScanState) -> String {
             csv_field(r.hostname.as_deref().unwrap_or("")),
             csv_field(&ports_text(&r.open_ports)),
             r.mac.as_ref().map(mac::text).unwrap_or_default(),
-            csv_field(r.vendor.unwrap_or("")),
+            csv_field(vendors::cell(r.mac.as_ref(), r.vendor)),
             r.latency_ms.map(|m| format!("{m:.2}")).unwrap_or_default(),
         ));
     }
@@ -611,7 +1004,7 @@ fn to_txt(st: &ScanState) -> String {
             status_text(r.status),
             r.hostname.as_deref().unwrap_or(""),
             r.mac.as_ref().map(mac::text).unwrap_or_default(),
-            r.vendor.unwrap_or(""),
+            vendors::cell(r.mac.as_ref(), r.vendor),
             r.latency_ms
                 .map(|m| format!("{m:.1}ms"))
                 .unwrap_or_default(),
@@ -653,6 +1046,93 @@ mod tests {
         };
         st.done = 2;
         st
+    }
+
+    // ---- the table renders ----
+
+    /// Draw the real table, in a real egui context, over real rows.
+    ///
+    /// The row body is where the virtualised table, the context menu and the
+    /// painted sort marker meet, and egui_extras asserts on the order things
+    /// are called in. A headless context catches that class of bug without a
+    /// window: this test failed the first time the row menu was added, because
+    /// `row.response()` was read before the first `row.col`.
+    #[test]
+    fn the_table_draws_without_panicking() {
+        let ctx = egui::Context::default();
+        let mut app = App::new_for_test();
+        *app.state.write().unwrap() = sample();
+
+        // Sorted, so the header paints a marker as well as the rows drawing.
+        app.sort = Some((SortColumn::Ip, SortDir::Asc));
+        // A filter that keeps one of the two rows, so both the empty-message
+        // path and the row path are exercised.
+        for search in ["", "localhost", "no-such-host"] {
+            app.search = search.to_string();
+            // Two frames: the first lays the table out, the second reads the
+            // state the first frame stored.
+            for _ in 0..2 {
+                let mut out = ctx.run_ui(egui::RawInput::default(), |ui| app.table(ui));
+                // No GPU here, so the font atlas the pass produced is dropped
+                // deliberately rather than handed to a renderer.
+                out.textures_delta.clear();
+            }
+            // The table is a view: the rows are untouched by drawing them.
+            assert_eq!(app.state.read().unwrap().rows.len(), 2, "{search:?}");
+        }
+    }
+
+    /// A whole frame, not just the table: the controls, the interface picker
+    /// and the progress bar all draw over a real state, with a scan marked
+    /// running so the rate and the ETA are on the same path.
+    #[test]
+    fn a_whole_frame_draws_without_panicking() {
+        let ctx = egui::Context::default();
+        let mut app = App::new_for_test();
+        app.ifaces = vec![
+            (
+                crate::netif::Iface {
+                    name: "wlan0".to_string(),
+                    addr: "192.168.1.11".parse().unwrap(),
+                    prefix: 24,
+                },
+                true,
+            ),
+            (
+                crate::netif::Iface {
+                    name: "br-iot".to_string(),
+                    addr: "192.168.14.10".parse().unwrap(),
+                    prefix: 24,
+                },
+                false,
+            ),
+        ];
+        app.target_input = "192.168.1.0/24".to_string();
+        {
+            let mut st = app.state.write().unwrap();
+            *st = sample();
+            st.running = true;
+            st.started = Some(std::time::Instant::now() - Duration::from_secs(2));
+        }
+        for _ in 0..3 {
+            let mut out = ctx.run_ui(egui::RawInput::default(), |ui| app.frame(ui));
+            out.textures_delta.clear();
+        }
+        // Drawing is a read: the scan state must be exactly as it was left.
+        let st = app.state.read().unwrap();
+        assert_eq!(st.rows.len(), 2);
+        assert!(st.running);
+    }
+
+    /// The same, with nothing scanned yet: the empty message is its own path.
+    #[test]
+    fn the_table_draws_when_there_are_no_rows() {
+        let ctx = egui::Context::default();
+        let mut app = App::new_for_test();
+        for _ in 0..2 {
+            let mut out = ctx.run_ui(egui::RawInput::default(), |ui| app.table(ui));
+            out.textures_delta.clear();
+        }
     }
 
     #[test]
@@ -754,6 +1234,411 @@ mod tests {
         order.iter().map(|&i| rows[i].ip.to_string()).collect()
     }
 
+    // ---- the search box ----
+
+    /// A small table with one distinctive value in each column, so a match can
+    /// only come from the field under test.
+    fn searchable() -> Vec<HostRow> {
+        let mut wifi = row(
+            [10, 0, 0, 5],
+            Status::Alive,
+            &[22, 80],
+            Some(1.5),
+            Some("nas-box"),
+        );
+        wifi.mac = Some(mac("00:00:5e:00:53:01"));
+        wifi.vendor = Some("MAGNA CARTA");
+        let mut dead = row([10, 0, 0, 6], Status::Dead, &[], None, None);
+        dead.mac = Some(mac("4a:e6:eb:60:51:02"));
+        dead.vendor = None;
+        let printer = row(
+            [192, 168, 7, 20],
+            Status::Alive,
+            &[9100],
+            Some(4.0),
+            Some("printer-hall"),
+        );
+        vec![wifi, dead, printer]
+    }
+
+    fn found(rows: &[HostRow], search: &str) -> Vec<String> {
+        let order = build_order(rows, None, false, search);
+        ips(rows, &order)
+    }
+
+    #[test]
+    fn an_empty_search_matches_every_row() {
+        let rows = searchable();
+        assert_eq!(found(&rows, ""), ["10.0.0.5", "10.0.0.6", "192.168.7.20"]);
+        // Whitespace alone is not a search term either.
+        assert_eq!(found(&rows, "   ").len(), 3);
+    }
+
+    #[test]
+    fn the_search_matches_each_column() {
+        let rows = searchable();
+        // ip
+        assert_eq!(found(&rows, "192.168.7"), ["192.168.7.20"]);
+        // hostname
+        assert_eq!(found(&rows, "nas-box"), ["10.0.0.5"]);
+        // mac
+        assert_eq!(found(&rows, "4a:e6:eb"), ["10.0.0.6"]);
+        // vendor, both a real name and the two no-name cases
+        assert_eq!(found(&rows, "magna"), ["10.0.0.5"]);
+        assert_eq!(found(&rows, "randomized"), ["10.0.0.6"]);
+        // an open port
+        assert_eq!(found(&rows, "9100"), ["192.168.7.20"]);
+        // status
+        assert_eq!(found(&rows, "dead"), ["10.0.0.6"]);
+    }
+
+    #[test]
+    fn the_search_is_case_insensitive_both_ways() {
+        let rows = searchable();
+        assert_eq!(found(&rows, "NAS-BOX"), ["10.0.0.5"]);
+        assert_eq!(found(&rows, "Nas-Box"), ["10.0.0.5"]);
+        assert_eq!(found(&rows, "MAGNA CARTA"), ["10.0.0.5"]);
+        assert_eq!(found(&rows, "magna carta"), ["10.0.0.5"]);
+    }
+
+    #[test]
+    fn a_search_matching_nothing_returns_no_rows() {
+        let rows = searchable();
+        assert!(found(&rows, "no-such-host").is_empty());
+    }
+
+    #[test]
+    fn the_search_composes_with_alive_only() {
+        let rows = searchable();
+        // "10.0.0" covers an alive and a dead host.
+        assert_eq!(found(&rows, "10.0.0").len(), 2);
+        let order = build_order(&rows, None, true, "10.0.0");
+        assert_eq!(
+            ips(&rows, &order),
+            ["10.0.0.5"],
+            "the dead match must still be hidden"
+        );
+    }
+
+    #[test]
+    fn the_search_composes_with_the_sort() {
+        let rows = searchable();
+        let asc = build_order(&rows, Some((SortColumn::Ip, SortDir::Asc)), false, "10.0.0");
+        assert_eq!(ips(&rows, &asc), ["10.0.0.5", "10.0.0.6"]);
+        let desc = build_order(
+            &rows,
+            Some((SortColumn::Ip, SortDir::Desc)),
+            false,
+            "10.0.0",
+        );
+        assert_eq!(ips(&rows, &desc), ["10.0.0.6", "10.0.0.5"]);
+        // A search that leaves one row leaves the sort with nothing to do.
+        let one = build_order(&rows, Some((SortColumn::Ip, SortDir::Desc)), false, "9100");
+        assert_eq!(ips(&rows, &one), ["192.168.7.20"]);
+    }
+
+    /// The table is a view. The exports are the record, and a filter must not
+    /// touch them.
+    #[test]
+    fn the_search_does_not_change_the_exports() {
+        let rows = searchable();
+        let mut st = ScanState {
+            rows: rows.clone(),
+            ..Default::default()
+        };
+        st.done = rows.len();
+        let before_csv = to_csv(&st);
+        let before_txt = to_txt(&st);
+
+        // Whatever the user filters by, the exports are over every row.
+        for search in ["", "9100", "no-such-host", "magna"] {
+            let _ = build_order(&rows, Some((SortColumn::Ip, SortDir::Desc)), true, search);
+            assert_eq!(to_csv(&st), before_csv, "search={search:?}");
+            assert_eq!(to_txt(&st), before_txt, "search={search:?}");
+        }
+        assert_eq!(to_csv(&st).lines().count(), 1 + rows.len());
+    }
+
+    // ---- rate and ETA ----
+
+    #[test]
+    fn the_rate_needs_a_completed_host_and_a_clock_that_moved() {
+        // Nothing done yet: no measurement, so no number to invent.
+        assert_eq!(rate_and_eta(0, 10, Duration::from_secs(5)), (None, None));
+        // A clock that has not moved would divide by zero.
+        assert_eq!(rate_and_eta(5, 10, Duration::ZERO), (None, None));
+    }
+
+    #[test]
+    fn the_rate_is_hosts_per_second_so_far() {
+        let (rate, _) = rate_and_eta(50, 100, Duration::from_secs(10));
+        assert_eq!(rate, Some(5.0));
+        let (rate, _) = rate_and_eta(1, 100, Duration::from_millis(500));
+        assert_eq!(rate, Some(2.0));
+    }
+
+    #[test]
+    fn the_eta_is_the_remaining_work_at_that_rate() {
+        // 5 hosts/s, 50 left, so ten seconds.
+        let (_, eta) = rate_and_eta(50, 100, Duration::from_secs(10));
+        assert_eq!(eta, Some(Duration::from_secs(10)));
+        // 2 hosts/s, 98 left, so 49 seconds.
+        let (_, eta) = rate_and_eta(2, 100, Duration::from_secs(1));
+        assert_eq!(eta, Some(Duration::from_secs(49)));
+    }
+
+    #[test]
+    fn a_finished_scan_has_no_time_left() {
+        let (rate, eta) = rate_and_eta(100, 100, Duration::from_secs(10));
+        assert_eq!(rate, Some(10.0));
+        assert_eq!(eta, Some(Duration::ZERO));
+    }
+
+    /// More completed than planned happens when targets are rescanned mid-run.
+    /// The subtraction must saturate rather than underflow.
+    #[test]
+    fn more_done_than_total_does_not_underflow() {
+        let (_, eta) = rate_and_eta(120, 100, Duration::from_secs(10));
+        assert_eq!(eta, Some(Duration::ZERO));
+    }
+
+    #[test]
+    fn the_eta_text_is_readable_and_ascii() {
+        assert_eq!(eta_text(Duration::from_secs(0)), "0s");
+        assert_eq!(eta_text(Duration::from_secs(59)), "59s");
+        assert_eq!(eta_text(Duration::from_secs(60)), "1m00s");
+        assert_eq!(eta_text(Duration::from_secs(3599)), "59m59s");
+        assert_eq!(eta_text(Duration::from_secs(3600)), "1h00m");
+        assert_eq!(eta_text(Duration::from_secs(7380)), "2h03m");
+        for secs in [0, 5, 59, 60, 3599, 3600, 86_400] {
+            assert!(eta_text(Duration::from_secs(secs)).is_ascii(), "{secs}");
+        }
+    }
+
+    // ---- persisted settings ----
+
+    /// A stand-in for eframe's file-backed storage, so a test exercises the
+    /// same `set_value`/`get_value` pair the application uses without writing
+    /// to the user's home directory.
+    #[derive(Default)]
+    struct FakeStorage(std::collections::HashMap<String, String>);
+
+    impl eframe::Storage for FakeStorage {
+        fn get_string(&self, key: &str) -> Option<String> {
+            self.0.get(key).cloned()
+        }
+        fn set_string(&mut self, key: &str, value: String) {
+            self.0.insert(key.to_string(), value);
+        }
+        fn remove_string(&mut self, key: &str) {
+            self.0.remove(key);
+        }
+        fn flush(&mut self) {}
+    }
+
+    /// Save, then load the way a restart does: the settings come back whole.
+    #[test]
+    fn settings_survive_a_save_and_a_load() {
+        let settings = Settings {
+            targets: "192.168.1.0/24, 10.0.0.1".to_string(),
+            preset: Preset::Custom,
+            custom_ports: "22, 8080, 9100".to_string(),
+            timeout_ms: 750,
+            concurrency: 512,
+            alive_only: true,
+            sort: Some((SortColumn::Vendor, SortDir::Desc)),
+        };
+        let mut storage = FakeStorage::default();
+        eframe::set_value(&mut storage, SETTINGS_KEY, &settings);
+        let back: Settings = eframe::get_value(&storage, SETTINGS_KEY).unwrap();
+        assert_eq!(back, settings);
+    }
+
+    #[test]
+    fn every_sort_column_and_direction_survives_a_save_and_a_load() {
+        let mut storage = FakeStorage::default();
+        for (col, title) in SortColumn::ALL {
+            for dir in [SortDir::Asc, SortDir::Desc] {
+                let settings = Settings {
+                    targets: String::new(),
+                    preset: Preset::Common,
+                    custom_ports: String::new(),
+                    timeout_ms: 1000,
+                    concurrency: 200,
+                    alive_only: false,
+                    sort: Some((col, dir)),
+                };
+                eframe::set_value(&mut storage, SETTINGS_KEY, &settings);
+                let back: Settings = eframe::get_value(&storage, SETTINGS_KEY).unwrap();
+                assert_eq!(back.sort, Some((col, dir)), "{title} {dir:?}");
+            }
+        }
+        // Unsorted is a real state and has to survive too.
+        let settings = Settings {
+            targets: String::new(),
+            preset: Preset::Common,
+            custom_ports: String::new(),
+            timeout_ms: 1000,
+            concurrency: 200,
+            alive_only: false,
+            sort: None,
+        };
+        eframe::set_value(&mut storage, SETTINGS_KEY, &settings);
+        let back: Settings = eframe::get_value(&storage, SETTINGS_KEY).unwrap();
+        assert_eq!(back.sort, None);
+    }
+
+    /// Nothing stored is not an error, it is a first launch.
+    #[test]
+    fn an_empty_storage_loads_no_settings() {
+        let storage = FakeStorage::default();
+        assert_eq!(eframe::get_value::<Settings>(&storage, SETTINGS_KEY), None);
+    }
+
+    /// The settings file is plain text a user can edit, so `apply` is a trust
+    /// boundary: a zero timeout would make every probe fail.
+    #[test]
+    fn a_hand_edited_settings_file_is_clamped() {
+        let mut app = App::new_for_test();
+        app.apply(Settings {
+            targets: "10.0.0.0/24".to_string(),
+            preset: Preset::Top1000,
+            custom_ports: "1-1024".to_string(),
+            timeout_ms: 0,
+            concurrency: 0,
+            alive_only: true,
+            sort: Some((SortColumn::Ports, SortDir::Asc)),
+        });
+        assert_eq!(app.target_input, "10.0.0.0/24");
+        assert_eq!(app.preset, Preset::Top1000);
+        assert!(app.timeout_ms >= 50, "timeout was {}", app.timeout_ms);
+        assert!(app.concurrency >= 1, "concurrency was {}", app.concurrency);
+        assert!(app.alive_only);
+        assert_eq!(app.sort, Some((SortColumn::Ports, SortDir::Asc)));
+
+        // And the absurd end is clamped too.
+        app.apply(Settings {
+            targets: String::new(),
+            preset: Preset::Common,
+            custom_ports: String::new(),
+            timeout_ms: u64::MAX,
+            concurrency: usize::MAX,
+            alive_only: false,
+            sort: None,
+        });
+        assert!(app.timeout_ms <= 60_000, "timeout was {}", app.timeout_ms);
+        assert!(
+            app.concurrency <= 4096,
+            "concurrency was {}",
+            app.concurrency
+        );
+    }
+
+    /// What `save` writes is what `new` would read back, so a restart keeps the
+    /// user's setup. The results are deliberately not in there.
+    #[test]
+    fn what_is_saved_is_what_is_restored() {
+        let mut app = App::new_for_test();
+        app.target_input = "172.16.0.0/12".to_string();
+        app.preset = Preset::Custom;
+        app.custom_ports = "8000-8010".to_string();
+        app.timeout_ms = 2500;
+        app.concurrency = 64;
+        app.alive_only = true;
+        app.sort = Some((SortColumn::Hostname, SortDir::Asc));
+
+        let saved = app.settings();
+        let mut restored = App::new_for_test();
+        restored.apply(saved.clone());
+        assert_eq!(restored.settings(), saved);
+    }
+
+    #[test]
+    fn only_the_sorted_column_carries_a_marker_and_it_follows_the_direction() {
+        for (col, title) in SortColumn::ALL {
+            assert_eq!(marker_direction(col, None), None, "{title} unsorted");
+            assert_eq!(
+                marker_direction(col, Some((col, SortDir::Asc))),
+                Some(true),
+                "{title} ascending points up"
+            );
+            assert_eq!(
+                marker_direction(col, Some((col, SortDir::Desc))),
+                Some(false),
+                "{title} descending points down"
+            );
+            // Every other column stays bare.
+            for (other, other_title) in SortColumn::ALL {
+                if other != col {
+                    assert_eq!(
+                        marker_direction(other, Some((col, SortDir::Asc))),
+                        None,
+                        "{other_title} must not be marked when {title} is sorted"
+                    );
+                }
+            }
+        }
+    }
+
+    // ---- glyph coverage ----
+
+    /// The regression test for the tofu boxes. A character that no bundled
+    /// face carries is drawn as a box, so nothing outside `SAFE_GLYPHS` may
+    /// appear in this file. The scan covers the whole source, comments
+    /// included, which is stricter than the UI strings alone.
+    #[test]
+    fn no_glyph_in_this_file_is_missing_from_the_bundled_faces() {
+        let mut offenders: Vec<char> = include_str!("app.rs")
+            .chars()
+            .filter(|c| !c.is_ascii())
+            .collect();
+        offenders.sort_unstable();
+        offenders.dedup();
+        for c in offenders {
+            assert!(
+                SAFE_GLYPHS.iter().any(|&(k, _)| k == c),
+                "U+{:04X} {c:?} is not in SAFE_GLYPHS: either paint it with \
+                 glyphs::paint, or add it with the face that covers it",
+                c as u32
+            );
+        }
+    }
+
+    /// Each entry has to name a face that actually ships, so the list cannot
+    /// claim coverage from a font that is not there. Whether the entry also
+    /// carries a prose comment is a matter for the reader, not the compiler.
+    #[test]
+    fn every_safe_glyph_names_a_bundled_face() {
+        assert!(
+            !SAFE_GLYPHS.is_empty(),
+            "an empty allow-list would pass the coverage test trivially"
+        );
+        for &(c, face) in SAFE_GLYPHS {
+            assert!(
+                BUNDLED_FACES.contains(&face),
+                "U+{:04X} claims {face:?}, which is not a bundled face",
+                c as u32
+            );
+        }
+    }
+
+    /// The characters that were replaced must stay replaced: each one is in
+    /// Hack alone (or nowhere), so it would be a box in a proportional label.
+    /// Built from code points, so this test's own source stays ASCII and the
+    /// coverage scan above does not trip over it.
+    #[test]
+    fn the_tofu_prone_characters_are_gone() {
+        let src = include_str!("app.rs");
+        for cp in [0x25B2u32, 0x25BC, 0x25A0, 0x2715] {
+            let c = char::from_u32(cp).unwrap();
+            assert!(
+                !src.contains(c),
+                "U+{cp:04X} {c:?} is back in app.rs; the sort marker and the Stop \
+                 cross are painted by glyphs now"
+            );
+        }
+    }
+
     #[test]
     fn sort_toggle_cycles_asc_desc_none() {
         let c = SortColumn::Status;
@@ -777,9 +1662,9 @@ mod tests {
             row([10, 0, 0, 2], Status::Alive, &[22], Some(1.0), None),
             row([10, 0, 0, 3], Status::Dead, &[], None, None),
         ];
-        let asc = build_order(&rows, Some((SortColumn::Status, SortDir::Asc)), false);
+        let asc = build_order(&rows, Some((SortColumn::Status, SortDir::Asc)), false, "");
         assert_eq!(asc[0], 1, "alive row must come first");
-        let desc = build_order(&rows, Some((SortColumn::Status, SortDir::Desc)), false);
+        let desc = build_order(&rows, Some((SortColumn::Status, SortDir::Desc)), false, "");
         assert_eq!(desc[2], 1, "alive row must come last when reversed");
     }
 
@@ -790,13 +1675,13 @@ mod tests {
             row([192, 168, 1, 9], Status::Dead, &[], None, None),
             row([192, 168, 1, 2], Status::Dead, &[], None, None),
         ];
-        let asc = build_order(&rows, Some((SortColumn::Ip, SortDir::Asc)), false);
+        let asc = build_order(&rows, Some((SortColumn::Ip, SortDir::Asc)), false, "");
         assert_eq!(
             ips(&rows, &asc),
             ["192.168.1.2", "192.168.1.9", "192.168.1.10"],
             "a string sort would put 192.168.1.10 before 192.168.1.9"
         );
-        let desc = build_order(&rows, Some((SortColumn::Ip, SortDir::Desc)), false);
+        let desc = build_order(&rows, Some((SortColumn::Ip, SortDir::Desc)), false, "");
         assert_eq!(
             ips(&rows, &desc),
             ["192.168.1.10", "192.168.1.9", "192.168.1.2"]
@@ -812,7 +1697,7 @@ mod tests {
             row([10, 0, 0, 4], Status::Alive, &[22], None, None),
         ];
         for dir in [SortDir::Asc, SortDir::Desc] {
-            let order = build_order(&rows, Some((SortColumn::Latency, dir)), false);
+            let order = build_order(&rows, Some((SortColumn::Latency, dir)), false, "");
             let last = *order.last().unwrap();
             assert!(
                 rows[last].latency_ms.is_none(),
@@ -826,9 +1711,9 @@ mod tests {
                 .collect();
             assert_eq!(measured.len(), 2);
         }
-        let asc = build_order(&rows, Some((SortColumn::Latency, SortDir::Asc)), false);
+        let asc = build_order(&rows, Some((SortColumn::Latency, SortDir::Asc)), false, "");
         assert_eq!(ips(&rows, &asc)[..2], ["10.0.0.3", "10.0.0.2"]);
-        let desc = build_order(&rows, Some((SortColumn::Latency, SortDir::Desc)), false);
+        let desc = build_order(&rows, Some((SortColumn::Latency, SortDir::Desc)), false, "");
         assert_eq!(ips(&rows, &desc)[..2], ["10.0.0.2", "10.0.0.3"]);
     }
 
@@ -840,12 +1725,17 @@ mod tests {
             row([10, 0, 0, 3], Status::Alive, &[], Some(1.0), Some("Alpha")),
             row([10, 0, 0, 4], Status::Alive, &[], Some(1.0), Some("")),
         ];
-        let asc = build_order(&rows, Some((SortColumn::Hostname, SortDir::Asc)), false);
+        let asc = build_order(&rows, Some((SortColumn::Hostname, SortDir::Asc)), false, "");
         assert_eq!(
             ips(&rows, &asc),
             ["10.0.0.3", "10.0.0.2", "10.0.0.1", "10.0.0.4"]
         );
-        let desc = build_order(&rows, Some((SortColumn::Hostname, SortDir::Desc)), false);
+        let desc = build_order(
+            &rows,
+            Some((SortColumn::Hostname, SortDir::Desc)),
+            false,
+            "",
+        );
         assert_eq!(
             ips(&rows, &desc)[..2],
             ["10.0.0.2", "10.0.0.3"],
@@ -874,20 +1764,101 @@ mod tests {
 
         for col in [SortColumn::Mac, SortColumn::Vendor] {
             for dir in [SortDir::Asc, SortDir::Desc] {
-                let order = build_order(&rows, Some((col, dir)), false);
+                let order = build_order(&rows, Some((col, dir)), false, "");
                 let last = *order.last().unwrap();
                 assert_eq!(last, 2, "{col:?} {dir:?} did not pin the empty row last");
             }
         }
 
-        let asc = build_order(&rows, Some((SortColumn::Mac, SortDir::Asc)), false);
+        let asc = build_order(&rows, Some((SortColumn::Mac, SortDir::Asc)), false, "");
         assert_eq!(ips(&rows, &asc)[..2], ["10.0.0.2", "10.0.0.1"]);
-        let desc = build_order(&rows, Some((SortColumn::Mac, SortDir::Desc)), false);
+        let desc = build_order(&rows, Some((SortColumn::Mac, SortDir::Desc)), false, "");
         assert_eq!(ips(&rows, &desc)[..2], ["10.0.0.1", "10.0.0.2"]);
 
         // Vendor is compared case-insensitively, like hostname.
-        let asc = build_order(&rows, Some((SortColumn::Vendor, SortDir::Asc)), false);
+        let asc = build_order(&rows, Some((SortColumn::Vendor, SortDir::Asc)), false, "");
         assert_eq!(ips(&rows, &asc)[..2], ["10.0.0.2", "10.0.0.1"]);
+    }
+
+    /// The Vendor column's three no-name values carry no name, so they sort
+    /// last exactly like an empty cell: only a real vendor name is ordered.
+    #[test]
+    fn vendor_no_name_values_sort_last_in_both_directions() {
+        let mut rows = vec![
+            row([10, 0, 0, 1], Status::Alive, &[], None, None),
+            row([10, 0, 0, 2], Status::Alive, &[], None, None),
+            row([10, 0, 0, 3], Status::Alive, &[], None, None),
+            row([10, 0, 0, 4], Status::Alive, &[], None, None),
+            row([10, 0, 0, 5], Status::Alive, &[], None, None),
+        ];
+        // A real name, sorted by name.
+        rows[0].mac = Some(mac("00:00:5e:00:53:01"));
+        rows[0].vendor = Some("ACME");
+        rows[1].mac = Some(mac("00:00:5e:00:53:02"));
+        rows[1].vendor = Some("beta labs");
+        // Locally administered: no registry can name it.
+        rows[2].mac = Some(mac("4a:e6:eb:60:51:02"));
+        // Globally unique, no table row.
+        rows[3].mac = Some(mac("00:00:5f:00:00:01"));
+        // No MAC at all.
+        rows[4].mac = None;
+
+        // The names come first, ordered by name; the direction still applies
+        // to them, while the no-name tail stays last either way.
+        for (dir, named) in [
+            (SortDir::Asc, ["10.0.0.1", "10.0.0.2"]),
+            (SortDir::Desc, ["10.0.0.2", "10.0.0.1"]),
+        ] {
+            let order = build_order(&rows, Some((SortColumn::Vendor, dir)), false, "");
+            assert_eq!(
+                &ips(&rows, &order)[..2],
+                named,
+                "{dir:?}: the two names must come first, in name order"
+            );
+            // The three no-name rows fill the tail, in address order (stable).
+            let tail: Vec<String> = ips(&rows, &order)[2..].to_vec();
+            assert_eq!(
+                tail,
+                ["10.0.0.3", "10.0.0.4", "10.0.0.5"],
+                "{dir:?}: empty, randomized and unknown all sort last"
+            );
+        }
+    }
+
+    /// The Vendor cell and the CSV/TXT exports agree: the user sees the same
+    /// literal in both, and it is one of the four documented cases.
+    #[test]
+    fn the_vendor_cell_is_the_same_literal_in_the_table_and_the_exports() {
+        let mut rows = vec![
+            row([10, 0, 0, 1], Status::Alive, &[], None, None),
+            row([10, 0, 0, 2], Status::Alive, &[], None, None),
+            row([10, 0, 0, 3], Status::Alive, &[], None, None),
+            row([10, 0, 0, 4], Status::Alive, &[], None, None),
+        ];
+        rows[0].mac = Some(mac("00:00:5e:00:53:01"));
+        rows[0].vendor = Some("MAGNA CARTA");
+        rows[1].mac = Some(mac("4a:e6:eb:60:51:02"));
+        rows[2].mac = Some(mac("00:00:5f:00:00:01"));
+        rows[3].mac = None;
+
+        let mut st = ScanState {
+            rows: rows.clone(),
+            ..Default::default()
+        };
+        st.done = rows.len();
+        let csv = to_csv(&st);
+        let txt = to_txt(&st);
+        for (i, expected) in ["MAGNA CARTA", "randomized", "unknown", ""]
+            .iter()
+            .enumerate()
+        {
+            let cell = vendors::cell(rows[i].mac.as_ref(), rows[i].vendor);
+            assert_eq!(cell, *expected, "row {i}");
+            assert!(csv.contains(expected), "csv is missing {expected:?}");
+            assert!(txt.contains(expected), "txt is missing {expected:?}");
+        }
+        // The empty case is still a field, not a missing column.
+        assert_eq!(csv.lines().count(), 1 + rows.len());
     }
 
     #[test]
@@ -900,7 +1871,7 @@ mod tests {
         // byte compare of the fixed-width hex is the same as a numeric one.
         rows[0].mac = Some(mac("aa:bb:cc:00:00:0a"));
         rows[1].mac = Some(mac("aa:bb:cc:00:00:02"));
-        let asc = build_order(&rows, Some((SortColumn::Mac, SortDir::Asc)), false);
+        let asc = build_order(&rows, Some((SortColumn::Mac, SortDir::Asc)), false, "");
         assert_eq!(ips(&rows, &asc), ["10.0.0.2", "10.0.0.1"]);
     }
 
@@ -912,7 +1883,7 @@ mod tests {
             row([10, 0, 0, 3], Status::Alive, &[1, 2], Some(1.0), None),
             row([10, 0, 0, 4], Status::Alive, &[], Some(1.0), None),
         ];
-        let asc = build_order(&rows, Some((SortColumn::Ports, SortDir::Asc)), false);
+        let asc = build_order(&rows, Some((SortColumn::Ports, SortDir::Asc)), false, "");
         assert_eq!(
             ips(&rows, &asc),
             ["10.0.0.4", "10.0.0.2", "10.0.0.3", "10.0.0.1"],
@@ -928,9 +1899,9 @@ mod tests {
             row([10, 0, 0, 3], Status::Pending, &[], None, None),
             row([10, 0, 0, 4], Status::Alive, &[80], Some(2.0), None),
         ];
-        let filtered = build_order(&rows, None, true);
+        let filtered = build_order(&rows, None, true, "");
         assert_eq!(ips(&rows, &filtered), ["10.0.0.2", "10.0.0.4"]);
-        let all = build_order(&rows, None, false);
+        let all = build_order(&rows, None, false, "");
         assert_eq!(all.len(), rows.len());
         assert_eq!(all, vec![0, 1, 2, 3], "no sort means natural row order");
     }
@@ -943,7 +1914,7 @@ mod tests {
             row([10, 0, 0, 3], Status::Alive, &[22], None, None),
             row([10, 0, 0, 4], Status::Alive, &[22], Some(3.0), None),
         ];
-        let order = build_order(&rows, Some((SortColumn::Latency, SortDir::Asc)), true);
+        let order = build_order(&rows, Some((SortColumn::Latency, SortDir::Asc)), true, "");
         assert_eq!(
             ips(&rows, &order),
             ["10.0.0.4", "10.0.0.2", "10.0.0.3"],
@@ -963,7 +1934,7 @@ mod tests {
         };
         // Whatever the table shows, the files keep every row.
         assert_eq!(
-            build_order(&st.rows, Some((SortColumn::Ip, SortDir::Desc)), true).len(),
+            build_order(&st.rows, Some((SortColumn::Ip, SortDir::Desc)), true, "").len(),
             1
         );
         assert_eq!(to_csv(&st).lines().count(), 4);

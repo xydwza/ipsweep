@@ -13,7 +13,7 @@ pub const COMMON: &[u16] = &[
 /// scanner needs no root and no raw sockets.
 pub const DISCOVERY_PORTS: &[u16] = &[80, 443, 22, 445, 3389, 8080, 21, 23, 25, 139, 8443, 5900];
 
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+#[derive(Clone, Copy, PartialEq, Eq, Debug, serde::Serialize, serde::Deserialize)]
 pub enum Preset {
     Common,
     Top100,
