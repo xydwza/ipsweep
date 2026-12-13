@@ -29,6 +29,11 @@ tokio = { version = "1", features = [
 # driven from spawn_blocking.
 dns-lookup = "4"
 
+# Unprivileged ICMP echo for host discovery. A SOCK_DGRAM ICMP socket needs no
+# root where net.ipv4.ping_group_range covers our group; where it does not,
+# the scan degrades to TCP-only discovery.
+surge-ping = "0.9.1"
+
 [profile.release]
 lto = true
 codegen-units = 1
