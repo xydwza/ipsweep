@@ -535,7 +535,7 @@ impl App {
             }
         });
         ui.horizontal(|ui| {
-            if glyphs::icon_button(ui, !running, glyphs::Icon::Up, "Start").clicked() {
+            if glyphs::icon_button(ui, !running, glyphs::Icon::Play, "Start").clicked() {
                 self.start();
             }
             if glyphs::icon_button(ui, running, glyphs::Icon::Cross, "Stop").clicked() {
@@ -1147,6 +1147,65 @@ mod tests {
         let st = app.state.read().unwrap();
         assert_eq!(st.rows.len(), 2);
         assert!(st.running);
+    }
+
+    /// The green has to reach the screen, not just sit in a helper: this walks
+    /// the frame's own shapes and looks for the fill the Start button painted.
+    ///
+    /// It is also the end-to-end check on the disabled case. A scan is running
+    /// when the Start button is disabled, and a green play triangle there would
+    /// read as pressable.
+    #[test]
+    fn the_start_button_paints_green_and_the_stop_button_never_does() {
+        let ctx = egui::Context::default();
+        let mut app = App::new_for_test();
+        // A headless context has no window, and egui clips a panel to the
+        // screen it is given: without a screen rect the controls row is clipped
+        // away and the buttons are never drawn at all.
+        let input = || egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(1100.0, 720.0),
+            )),
+            ..Default::default()
+        };
+        // egui learns a panel's height from the frame before, so the very first
+        // pass clips the controls row away and draws nothing in it. One frame
+        // settles the layout; the assertions run after that.
+        let settle = |ctx: &egui::Context, app: &mut App| {
+            let mut out = ctx.run_ui(input(), |ui| app.frame(ui));
+            out.textures_delta.clear();
+        };
+        // Either green: a headless context has no system theme to follow, so
+        // which of the two applies is not this test's business. That the icon
+        // is green at all is.
+        let is_green =
+            |c: egui::Color32| c == glyphs::PLAY_GREEN_DARK || c == glyphs::PLAY_GREEN_LIGHT;
+        let green = |out: &egui::FullOutput| {
+            out.shapes.iter().any(|clipped| match &clipped.shape {
+                egui::Shape::Path(p) => is_green(p.fill),
+                _ => false,
+            })
+        };
+
+        // Idle: Start is enabled, so its play triangle is green.
+        settle(&ctx, &mut app);
+        for _ in 0..3 {
+            let mut out = ctx.run_ui(input(), |ui| app.frame(ui));
+            out.textures_delta.clear();
+            assert!(green(&out), "the enabled Start button painted no green");
+        }
+
+        // Scanning: Start is disabled and greys out, and Stop is never green.
+        app.state.write().unwrap().running = true;
+        for _ in 0..3 {
+            let mut out = ctx.run_ui(input(), |ui| app.frame(ui));
+            out.textures_delta.clear();
+            assert!(
+                !green(&out),
+                "a disabled Start button painted the green anyway"
+            );
+        }
     }
 
     /// The same, with nothing scanned yet: the empty message is its own path.
