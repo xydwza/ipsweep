@@ -7,6 +7,26 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- Sortable results table. Every column header (Status, IP, Hostname, Open ports,
+  Latency) is clickable: the first click sorts ascending, the second descending,
+  the third clears the sort back to natural order. The active column shows a
+  ▲ or ▼ marker.
+- An "Only alive" toggle that hides dead rows. It changes the table only;
+  Export CSV and Export TXT still contain every scanned host.
+- `ScanState::generation`, bumped on every result write, so the UI can tell
+  that the result set moved without diffing it.
+
+### Notes
+
+- Sorting compares values, not text: IPs numerically, status by alive/dead,
+  ports by count and then lowest port, latency numerically, hostnames
+  case-insensitively. Rows with no value (no latency, no hostname) always sort
+  last, in both directions.
+- The display order is an index vector rebuilt at most once per frame, so the
+  table stays virtualised and a /16 range does not re-sort per row.
+
 ## [0.1.0] - 2026-12-13
 
 First release. MVP scope: a light TCP connect scanner with an egui front end.
