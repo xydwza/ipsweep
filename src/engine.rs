@@ -1,6 +1,7 @@
 //! The scan engine. Runs on the tokio runtime; the UI only ever reads the
 //! shared state, so it can never block on I/O.
 
+use std::collections::HashMap;
 use std::net::{IpAddr, Ipv4Addr};
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Duration, Instant};
@@ -213,7 +214,7 @@ struct Ctx {
 /// and, at most once per refresh window, a small read from procfs.
 #[derive(Default)]
 struct Arp {
-    table: std::collections::HashMap<Ipv4Addr, [u8; 6]>,
+    table: HashMap<Ipv4Addr, [u8; 6]>,
     read_at: Option<Instant>,
 }
 
@@ -283,9 +284,39 @@ async fn run(
     // Drain so aborted tasks have dropped their sockets before we report done.
     while set.join_next().await.is_some() {}
 
+    // A row can be written before the kernel has recorded the neighbour our own
+    // probe created: the 250 ms staleness cap on the per-row lookup makes that
+    // likely on a fast scan, which is why a Vendor cell would read as missing
+    // data when the data was only late. One more read, once, closes that gap.
+    if state.read().unwrap().rows.iter().any(|r| r.mac.is_none()) {
+        backfill_macs(&state, &mac::read_table());
+    }
+
     let mut st = state.write().unwrap();
     st.running = false;
     st.ended = Some(Instant::now());
+}
+
+/// Fill in the MAC for every row that still has none. Returns how many it
+/// filled.
+///
+/// A row that already has one is left alone: the scan's own reading is the one
+/// that belongs to that host, and overwriting it could only lose information.
+fn backfill_macs(state: &RwLock<ScanState>, table: &HashMap<Ipv4Addr, [u8; 6]>) -> usize {
+    let mut st = state.write().unwrap();
+    let mut filled = 0;
+    for row in st.rows.iter_mut().filter(|r| r.mac.is_none()) {
+        if let Some(mac) = table.get(&row.ip).copied() {
+            row.mac = Some(mac);
+            row.vendor = vendors::lookup(&mac);
+            filled += 1;
+        }
+    }
+    if filled > 0 {
+        // Rows moved, so the UI has to rebuild its display order.
+        st.generation = st.generation.wrapping_add(1);
+    }
+    filled
 }
 
 async fn scan_host(ctx: Arc<Ctx>, index: usize, ip: Ipv4Addr) {
@@ -653,6 +684,78 @@ mod tests {
         assert_eq!(st.rows[0].status, Status::Alive, "{:?}", st.rows[0]);
         assert_eq!(st.rows[1].status, Status::Dead, "{:?}", st.rows[1]);
         assert!(st.rows[1].open_ports.is_empty());
+    }
+
+    // ---- the end-of-scan neighbour pass ----
+
+    /// The gap this closes: a scan can finish a row before the kernel has
+    /// written the neighbour entry, which reads as "our table is missing a
+    /// row" when the data was only late.
+    #[test]
+    fn the_final_pass_fills_rows_that_had_no_mac_yet() {
+        let state = RwLock::new(new_state(&[
+            Ipv4Addr::new(10, 0, 0, 1),
+            Ipv4Addr::new(10, 0, 0, 2),
+        ]));
+        let known = [0x00, 0x00, 0x5e, 0x00, 0x53, 0x01];
+        {
+            let mut st = state.write().unwrap();
+            st.rows[0].mac = Some(known);
+            st.rows[0].vendor = Some("FIRST");
+        }
+        let before = state.read().unwrap().generation;
+
+        let mut table = HashMap::new();
+        // A different address for a row that already has one: it must lose.
+        table.insert(
+            Ipv4Addr::new(10, 0, 0, 1),
+            [0xaa, 0xbb, 0xcc, 0xdd, 0xee, 0xff],
+        );
+        table.insert(Ipv4Addr::new(10, 0, 0, 2), known);
+        // An entry for a host that is not in the scan at all.
+        table.insert(
+            Ipv4Addr::new(10, 0, 0, 9),
+            [0x11, 0x22, 0x33, 0x44, 0x55, 0x66],
+        );
+
+        assert_eq!(backfill_macs(&state, &table), 1);
+        let st = state.read().unwrap();
+        assert_eq!(st.rows[1].mac, Some(known), "the empty row was not filled");
+        assert_eq!(st.rows[0].mac, Some(known), "the known row was overwritten");
+        assert_eq!(st.rows[0].vendor, Some("FIRST"));
+        assert_ne!(
+            st.generation, before,
+            "a filled row must bump the generation, or the UI will not re-sort"
+        );
+    }
+
+    #[test]
+    fn the_final_pass_is_silent_when_there_is_nothing_to_fill() {
+        let state = RwLock::new(new_state(&[Ipv4Addr::new(10, 0, 0, 1)]));
+        state.write().unwrap().rows[0].mac = Some([0x00, 0x11, 0x22, 0x33, 0x44, 0x55]);
+        let before = state.read().unwrap().generation;
+
+        let mut table = HashMap::new();
+        table.insert(
+            Ipv4Addr::new(10, 0, 0, 1),
+            [0xaa, 0xbb, 0xcc, 0xdd, 0xee, 0xff],
+        );
+        assert_eq!(backfill_macs(&state, &table), 0);
+        assert_eq!(
+            state.read().unwrap().generation,
+            before,
+            "no row changed, so the UI must not re-sort"
+        );
+    }
+
+    #[test]
+    fn the_final_pass_against_an_empty_table_changes_nothing() {
+        let state = RwLock::new(new_state(&[Ipv4Addr::new(10, 0, 0, 1)]));
+        let before = state.read().unwrap().generation;
+        assert_eq!(backfill_macs(&state, &HashMap::new()), 0);
+        let st = state.read().unwrap();
+        assert!(st.rows[0].mac.is_none());
+        assert_eq!(st.generation, before);
     }
 
     #[tokio::test]

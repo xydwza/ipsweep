@@ -16,6 +16,52 @@ pub fn lookup(mac: &[u8; 6]) -> Option<&'static str> {
     TABLE.get_or_init(Vendors::load).as_ref()?.lookup(mac)
 }
 
+/// Shown when there is a MAC but no owner to name, because the address is
+/// locally administered.
+pub const RANDOMIZED: &str = "randomized";
+/// Shown when there is a MAC, it is globally unique, and the table has no row
+/// for its prefix.
+pub const UNKNOWN: &str = "unknown";
+
+/// Whether `mac` is locally administered: bit 1 of the first octet.
+///
+/// Phones and laptops set this to randomise their address, and the IEEE
+/// registry never assigns a locally administered prefix, so for these "no
+/// vendor" means "this address has no owner" rather than "our table is missing
+/// a row". A user who cannot tell those apart concludes the database is broken.
+pub fn is_local(mac: &[u8; 6]) -> bool {
+    mac[0] & 0x02 != 0
+}
+
+/// What the Vendor column, and the exports, show for a row.
+///
+/// Four cases, and the distinction is the point:
+///
+/// - empty: no MAC at all. The host is behind a router or has no neighbour
+///   entry. Normal, not an error.
+/// - `randomized`: the address is locally administered, so no registry can
+///   resolve it.
+/// - `unknown`: the address is globally unique but its prefix is not in the
+///   table.
+/// - anything else: the vendor.
+pub fn cell(mac: Option<&[u8; 6]>, vendor: Option<&'static str>) -> &'static str {
+    let Some(mac) = mac else {
+        return "";
+    };
+    if is_local(mac) {
+        return RANDOMIZED;
+    }
+    vendor.unwrap_or(UNKNOWN)
+}
+
+/// Whether a Vendor cell names an owner, rather than saying why it cannot.
+///
+/// Only a name is sorted by name; the other three cases carry no name and sort
+/// last, exactly like an empty value.
+pub fn is_name(text: &str) -> bool {
+    !text.is_empty() && text != RANDOMIZED && text != UNKNOWN
+}
+
 /// The bundled IEEE registry: one line per assignment, `PREFIX<TAB>Name`,
 /// sorted by prefix.
 struct Vendors {
@@ -207,6 +253,65 @@ AABBCC\tSOMEBODY ELSE
         );
         assert_eq!(t.starts.len(), 1, "only the well-formed line is indexed");
         assert_eq!(t.lookup(&mac("00:00:5e:00:00:01")), Some("GOOD"));
+    }
+
+    // ---- the four cases the Vendor column can show ----
+
+    #[test]
+    fn no_mac_is_an_empty_cell() {
+        // Behind a router, or no neighbour entry. Normal, not an error.
+        assert_eq!(cell(None, None), "");
+        // Even a stale name cannot survive a missing MAC: without the address
+        // there is nothing to attribute it to.
+        assert_eq!(cell(None, Some("MAGNA CARTA")), "");
+    }
+
+    #[test]
+    fn a_locally_administered_mac_is_randomized() {
+        // 4a:e6:eb:... and b2:58:5f:... are real randomised addresses seen on
+        // a home LAN. Bit 1 of the first octet is what makes them local.
+        for text in [
+            "4a:e6:eb:60:51:02",
+            "b2:58:5f:c7:eb:5a",
+            "02:00:00:00:00:01",
+        ] {
+            let m = mac(text);
+            assert!(is_local(&m), "{text} should be locally administered");
+            assert_eq!(cell(Some(&m), None), RANDOMIZED, "{text}");
+            // A local address has no owner, so a table hit must not win.
+            assert_eq!(cell(Some(&m), Some("SOMEONE")), RANDOMIZED, "{text}");
+        }
+        // The all-zero first octet, and the documentation MAC, are global.
+        assert!(!is_local(&mac("00:00:5e:00:53:01")));
+        assert!(!is_local(&mac("00:11:22:33:44:55")));
+    }
+
+    #[test]
+    fn a_global_mac_with_no_assignment_is_unknown() {
+        // First octet even with bit 1 clear, so this one really is globally
+        // unique. (The classic de:ad:be:ef is not: 0xde has bit 1 set, so it is
+        // locally administered and lands in the case above.)
+        let m = mac("00:00:5f:00:00:01");
+        assert!(!is_local(&m));
+        assert_eq!(cell(Some(&m), None), UNKNOWN);
+        assert!(is_local(&mac("de:ad:be:ef:00:01")));
+    }
+
+    #[test]
+    fn a_global_mac_with_an_assignment_shows_the_vendor() {
+        let m = mac("00:00:5e:00:53:01");
+        assert_eq!(cell(Some(&m), Some("MAGNA CARTA")), "MAGNA CARTA");
+    }
+
+    #[test]
+    fn only_a_vendor_name_counts_as_a_name() {
+        for text in ["", RANDOMIZED, UNKNOWN] {
+            assert!(!is_name(text), "{text:?} carries no name");
+        }
+        assert!(is_name("MAGNA CARTA"));
+        // A vendor whose name happens to look like a status word is still a
+        // name: only the exact literals are reserved.
+        assert!(is_name("Unknown Inc."));
     }
 
     #[test]
