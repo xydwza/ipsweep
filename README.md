@@ -67,6 +67,51 @@ ping is unavailable, which is what keeps the app root-free everywhere.
 Reverse DNS runs only for hosts that answered, capped at 16 concurrent
 lookups, and never on the UI thread.
 
+### How a hostname is decided
+
+Reverse DNS is not enough on a home LAN. The router publishes no PTR records
+for DHCP clients, and systemd's NSS module answers `_gateway` for the default
+route — a synthetic placeholder, not a name. So an alive host is asked three
+ways, in order, and **the first source that yields a usable name wins**; the
+answers are never concatenated.
+
+1. **Reverse DNS** (PTR). Kept, and still the most trustworthy answer when a
+   real record exists.
+2. **mDNS** — a PTR query for `<reversed-ip>.in-addr.arpa` to `224.0.0.251:5353`,
+   TTL 1. mDNS is link-local, so the query is only sent from an interface whose
+   address is in the target's subnet; a target on no local link is not asked at
+   all, rather than sent out the wrong interface.
+3. **NetBIOS** — an NBSTAT node-status query to `<ip>:137`, taking the first
+   unique entry with the workstation suffix `0x00`.
+
+A name starting with `_` is rejected: RFC 1123 forbids it, and that is exactly
+what systemd synthesises. So `_gateway` falls through to the next source
+instead of being shown as the router's hostname.
+
+Both protocols share one socket pool per scan (not one socket per host, which
+would exhaust file descriptors on a `/16`), and every name lookup holds one of
+the same 16 permits reverse DNS uses, so name resolution cannot starve the port
+scan. mDNS waits about 700 ms and NetBIOS about 1000 ms, and Stop interrupts
+either immediately.
+
+## Install for the current user
+
+No sudo, home directory only:
+
+```sh
+cargo build --release
+install -Dm755 target/release/ipsweep ~/.local/bin/ipsweep
+install -Dm644 id.devzone.ipsweep.desktop ~/.local/share/applications/id.devzone.ipsweep.desktop
+install -Dm644 assets/ipsweep.svg ~/.local/share/icons/hicolor/scalable/apps/ipsweep.svg
+update-desktop-database ~/.local/share/applications 2>/dev/null || true
+gtk-update-icon-cache -f -t ~/.local/share/icons/hicolor 2>/dev/null || true
+```
+
+`Exec` in the desktop file is the absolute path `~/.local/bin/ipsweep`, and the
+window's app id is `id.devzone.ipsweep` to match the file name. GNOME on
+Wayland matches a running window to its desktop entry by app id, so if the two
+disagree the icon appears in the menu but not on the window.
+
 ## Limitations (v0.1.0)
 
 Explicitly not implemented, by design:
@@ -75,7 +120,7 @@ Explicitly not implemented, by design:
 - No UDP scanning.
 - No ICMP-based traceroute or TTL reporting. ICMP is used only for host
   discovery, and only for an echo reply; nothing else is read from the packet.
-- No plugins or "fetchers" (no NetBIOS name, no TTL, no HTTP title).
+- No plugins or "fetchers" (no TTL, no HTTP title, no SMB share enumeration).
 - No saved/favourite ranges, no profiles.
 - CSV and TXT export only. No XML.
 - No command runner.
@@ -95,6 +140,16 @@ Other known limits:
 - Unprivileged ICMP depends on `net.ipv4.ping_group_range`. Where it excludes
   your group, discovery is TCP-only and a host that answers pings but no TCP
   probe is reported dead. The status bar says when this happened.
+- mDNS is asked with the unicast-response bit set, so the answer comes back to
+  the querying socket. A responder that ignores that bit and answers by
+  multicast to port 5353 is not heard. In practice avahi, mDNSResponder and
+  Android's responder all honour it.
+- NetBIOS is a Windows protocol. A host with file sharing off, or with NetBIOS
+  disabled, answers nothing — that is not an error, it just leaves the host
+  unnamed.
+- Names are only looked up for hosts that answered. A dead host stays unnamed,
+  which is also the reason the Hostname column is often empty on a first scan
+  of a foreign network.
 
 ## Tests
 
@@ -103,8 +158,9 @@ cargo test
 ```
 
 Unit tests cover target parsing (CIDR, range, list, invalid, oversize) and
-port-spec parsing (list, range, invalid), plus CSV/TXT rendering. Engine tests
-use loopback only.
+port-spec parsing (list, range, invalid), plus CSV/TXT rendering. Name tests
+feed synthetic mDNS and NBSTAT packets, including compression pointers, a
+pointer loop and truncated replies. Engine tests use loopback only.
 
 ## Licence
 

@@ -41,9 +41,31 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   One ICMP client is created per scan and shared by every host, and the ping
   takes a permit from the same concurrency budget as the TCP probes, so neither
   the socket count nor the in-flight operation count grows.
+- mDNS and NetBIOS device name resolution, asked in that order after reverse
+  DNS, for hosts that answered. Reverse DNS alone left the Hostname column
+  empty on a home LAN: routers publish no PTR records for DHCP clients, and
+  systemd's NSS module answers the synthetic `_gateway` for the default route.
+  A name starting with `_` is now rejected outright, and the first source that
+  yields a usable name wins — the sources are never concatenated.
+
+  mDNS is link-local, so it is only asked from an interface whose address is in
+  the target's subnet. Both protocols share a socket pool per scan rather than a
+  socket per host, and every name lookup holds one of the 16 DNS permits, so
+  name resolution cannot starve the port scan. Stop interrupts either protocol
+  immediately; mDNS waits about 700 ms and NetBIOS about 1000 ms.
+- An application icon, `assets/ipsweep.svg`, and a desktop entry,
+  `id.devzone.ipsweep.desktop`. The window's app id is now
+  `id.devzone.ipsweep` to match the desktop file name: GNOME on Wayland matches
+  a running window to its entry by app id, and without this the icon shows in
+  the menu but not on the window.
 
 ### Notes
 
+- Device names are resolved from three sources in a fixed order — reverse DNS,
+  mDNS, NetBIOS — and the first usable one wins. A name starting with `_` is
+  not a name: RFC 1123 forbids it, and systemd's NSS module synthesises
+  `_gateway` for the default route, which used to be shown as the router's
+  hostname.
 - Host discovery is now ICMP first, TCP second. Only a genuine echo reply
   counts as a ping answer: surge-ping also delivers ICMP errors from routers on
   the path, and those say nothing about the target being up.
