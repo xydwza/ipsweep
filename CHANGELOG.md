@@ -23,6 +23,23 @@ broken database, and the settings they had to re-enter every launch.
   can break them. The non-ASCII that remains in the UI is limited to two
   codepoints, both carried by every face in the family chain, and a test holds
   the file to that list.
+- The Start button's icon pointed **up** and was not green, so it read as a sort
+  marker rather than a play control. It is now a green triangle pointing right,
+  painted like the other two, and it greys out with the button while a scan runs.
+- The window's close button was drawn as a **filled square**, and the window
+  carried minimize and maximize buttons the desktop had not asked for. `eframe`
+  depends on `winit` with default features off, which leaves out
+  `wayland-csd-adwaita`; with no server-side decorations from the compositor,
+  `winit` fell back to a frame that hard-codes Close as a filled rectangle.
+  Turning the feature on gives the real Adwaita frame, so the button is a cross
+  and the set of buttons follows the desktop's own window-button setting.
+- The MAC vendor table was read from disk at startup, and the installed binary
+  never found it: the paths it tried were beside the binary's prefix and under
+  the working directory, neither of which exists for a binary in `/usr/local/bin`
+  launched from the application menu. Every host therefore came out `unknown` or
+  `randomized`, which looked like a broken database rather than a missing file.
+  The table is now compiled into the binary, so it cannot be absent, and the
+  install step that copied it no longer exists.
 
 ### Added
 
