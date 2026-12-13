@@ -985,6 +985,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "ipsweep"
+version = "0.1.0"
+dependencies = [
+ "dns-lookup",
+ "eframe",
+ "egui",
+ "egui_extras",
+ "tokio",
+]
+
+[[package]]
 name = "itertools"
 version = "0.15.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1944,17 +1955,6 @@ dependencies = [
  "libc",
  "linux-raw-sys 0.12.1",
  "windows-sys 0.61.2",
-]
-
-[[package]]
-name = "rustscan-gui"
-version = "0.1.0"
-dependencies = [
- "dns-lookup",
- "eframe",
- "egui",
- "egui_extras",
- "tokio",
 ]
 
 [[package]]

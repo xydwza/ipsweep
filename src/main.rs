@@ -1,4 +1,4 @@
-//! rustscan-gui: a lightweight native-Rust TCP connect scanner with an egui
+//! ipsweep: a lightweight native-Rust TCP connect scanner with an egui
 //! front end.
 
 mod app;
@@ -12,11 +12,11 @@ fn main() -> eframe::Result<()> {
         viewport: egui::ViewportBuilder::default()
             .with_inner_size([1100.0, 720.0])
             .with_min_inner_size([820.0, 480.0])
-            .with_title("rustscan-gui"),
+            .with_title("ipsweep"),
         ..Default::default()
     };
     eframe::run_native(
-        "rustscan-gui",
+        "ipsweep",
         options,
         Box::new(|cc| Ok(Box::new(app::App::new(cc)))),
     )

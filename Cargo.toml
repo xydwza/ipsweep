@@ -1,8 +1,8 @@
 [package]
-name = "rustscan-gui"
+name = "ipsweep"
 version = "0.1.0"
 edition = "2024"
-description = "Lightweight native-Rust TCP connect scanner with an egui front end"
+description = "A lightweight native-Rust TCP port scanner with an egui front end"
 license = "MIT"
 
 [dependencies]

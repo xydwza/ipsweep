@@ -557,7 +557,7 @@ fn to_csv(st: &ScanState) -> String {
 
 fn to_txt(st: &ScanState) -> String {
     let mut out = format!(
-        "# rustscan-gui results: {} hosts, {} alive, {} open ports, {:.1}s\n",
+        "# ipsweep results: {} hosts, {} alive, {} open ports, {:.1}s\n",
         st.total(),
         st.alive_count(),
         st.open_port_count(),
@@ -626,7 +626,7 @@ mod tests {
     #[test]
     fn txt_has_a_summary_line() {
         let txt = to_txt(&sample());
-        assert!(txt.starts_with("# rustscan-gui results: 2 hosts, 1 alive, 2 open ports"));
+        assert!(txt.starts_with("# ipsweep results: 2 hosts, 1 alive, 2 open ports"));
         assert!(txt.contains("127.0.0.1"));
     }
 
