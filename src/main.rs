@@ -3,6 +3,7 @@
 
 mod app;
 mod engine;
+mod glyphs;
 mod mac;
 mod names;
 mod port_lists;
