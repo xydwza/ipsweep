@@ -6,6 +6,7 @@ mod engine;
 mod glyphs;
 mod mac;
 mod names;
+mod netif;
 mod port_lists;
 mod ports;
 mod targets;
