@@ -1034,6 +1034,8 @@ dependencies = [
  "eframe",
  "egui",
  "egui_extras",
+ "libc",
+ "socket2",
  "surge-ping",
  "tokio",
 ]

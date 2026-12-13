@@ -34,6 +34,12 @@ dns-lookup = "4"
 # the scan degrades to TCP-only discovery.
 surge-ping = "0.9.1"
 
+# mDNS and NetBIOS name queries. Both are hand-rolled, so all we need is a
+# socket we can set the multicast interface on (socket2) and the interface
+# list (libc). Both are already in the tree as transitive dependencies.
+socket2 = "0.6"
+libc = "0.2"
+
 [profile.release]
 lto = true
 codegen-units = 1

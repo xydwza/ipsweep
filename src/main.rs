@@ -3,6 +3,7 @@
 
 mod app;
 mod engine;
+mod names;
 mod port_lists;
 mod ports;
 mod targets;
@@ -12,7 +13,7 @@ fn main() -> eframe::Result<()> {
         viewport: egui::ViewportBuilder::default()
             .with_inner_size([1100.0, 720.0])
             .with_min_inner_size([820.0, 480.0])
-            .with_title("ipsweep"),
+            .with_title("ipsweep")
         ..Default::default()
     };
     eframe::run_native(

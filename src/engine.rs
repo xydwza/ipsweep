@@ -10,6 +10,8 @@ use tokio::net::TcpStream;
 use tokio::sync::{Semaphore, watch};
 use tokio::task::JoinSet;
 
+use crate::names::{Resolver, usable_name};
+
 /// Ports are probed in batches of this many per host, so a `1-65535` spec
 /// cannot spawn 65k tasks at once.
 const PORT_BATCH: usize = 32;
@@ -184,6 +186,8 @@ struct Ctx {
     /// a single receive task. A socket per host would be slower than the TCP
     /// probe it replaces and would exhaust file descriptors on a /16.
     ping: Option<Client>,
+    /// The mDNS and NetBIOS sockets, likewise one pool per scan.
+    resolver: Arc<Resolver>,
 }
 
 fn cancelled(cancel: &Cancel) -> bool {
@@ -207,6 +211,7 @@ async fn run(
         dns_sem: Arc::new(Semaphore::new(DNS_CONCURRENCY)),
         cancel: cancel.clone(),
         ping,
+        resolver: Arc::new(Resolver::new()),
     });
 
     let mut set: JoinSet<()> = JoinSet::new();
@@ -255,6 +260,7 @@ async fn scan_host(ctx: Arc<Ctx>, index: usize, ip: Ipv4Addr) {
         dns_sem,
         cancel,
         ping,
+        resolver,
     } = ctx.as_ref();
     let mut latency = None;
 
@@ -334,23 +340,51 @@ async fn scan_host(ctx: Arc<Ctx>, index: usize, ip: Ipv4Addr) {
     }
 
     if alive {
-        resolve_hostname(state.clone(), index, ip, dns_sem.clone()).await;
+        resolve_hostname(
+            state.clone(),
+            index,
+            ip,
+            dns_sem.clone(),
+            resolver.clone(),
+            cancel.clone(),
+        )
+        .await;
     }
 }
 
-/// Reverse DNS, off the blocking pool so it never stalls the runtime.
+/// A hostname, from the first source that yields a usable one.
+///
+/// Reverse DNS first because a real PTR record is the most trustworthy answer,
+/// then mDNS, then NetBIOS. Sources are never concatenated: `a.local` and
+/// `A-LAPTOP` are the same machine, not a compound name.
 async fn resolve_hostname(
     state: Arc<RwLock<ScanState>>,
     index: usize,
     ip: Ipv4Addr,
     dns_sem: Arc<Semaphore>,
+    resolver: Arc<Resolver>,
+    cancel: Cancel,
 ) {
+    // The permit is held across all three sources, so name lookups cannot
+    // outnumber the DNS limit and starve the port scan.
     let Ok(_permit) = dns_sem.acquire_owned().await else {
         return;
     };
-    let Ok(Ok(name)) =
+
+    let mut name = None;
+    if let Ok(Ok(raw)) =
         tokio::task::spawn_blocking(move || dns_lookup::lookup_addr(&IpAddr::V4(ip))).await
-    else {
+    {
+        name = usable_name(&raw);
+    }
+    if name.is_none() && !cancelled(&cancel) {
+        name = resolver.mdns(ip, &cancel).await;
+    }
+    if name.is_none() && !cancelled(&cancel) {
+        name = resolver.netbios(ip, &cancel).await;
+    }
+
+    let Some(name) = name else {
         return;
     };
     let mut st = state.write().unwrap();
