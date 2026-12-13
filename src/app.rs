@@ -802,9 +802,25 @@ impl App {
     }
 }
 
+/// How often the settings are written out, and so how often a frame is
+/// scheduled while the window is idle.
+///
+/// eframe's own default is 30 s; naming it here is what lets the keep-alive
+/// repaint and the auto-save agree on one number.
+const AUTO_SAVE_INTERVAL: Duration = Duration::from_secs(30);
+
 impl eframe::App for App {
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         self.frame(ui);
+    }
+
+    /// How often eframe writes the settings out.
+    ///
+    /// Overridden rather than left at eframe's own default so that `frame` can
+    /// schedule its keep-alive repaint from the same number, instead of a
+    /// second copy of it drifting away.
+    fn auto_save_interval(&self) -> Duration {
+        AUTO_SAVE_INTERVAL
     }
 
     /// Called by eframe periodically and on the way out. Only the settings:
@@ -838,6 +854,15 @@ impl App {
             // The engine mutates shared state without touching egui, so the
             // UI has to poll. 100 ms is well below what a human notices.
             ui.ctx().request_repaint_after(Duration::from_millis(100));
+        } else {
+            // An idle window still needs a frame now and then, or the settings
+            // never reach the disk: eframe's `maybe_autosave` is called from
+            // inside a frame, and egui paints nothing while nothing is
+            // happening. Without this the save only ever happens on a clean
+            // close, so a killed process or a session that ends loses the
+            // settings. One frame per interval costs nothing.
+            ui.ctx()
+                .request_repaint_after(eframe::App::auto_save_interval(self));
         }
     }
 }
@@ -1133,6 +1158,69 @@ mod tests {
             let mut out = ctx.run_ui(egui::RawInput::default(), |ui| app.table(ui));
             out.textures_delta.clear();
         }
+    }
+
+    // ---- the keep-alive frame, and the settings path ----
+
+    /// The bug this pins: eframe's auto-save is called from inside a frame,
+    /// and egui stops painting a window nobody is touching. Without a
+    /// scheduled repaint an idle window never reaches the save path, so the
+    /// settings only ever reached the disk on a clean close — and a killed
+    /// process, or a session that ends, lost them.
+    ///
+    /// `repaint_delay` is what the integration reads to decide when to wake
+    /// up, so it is the observable part of this.
+    #[test]
+    fn an_idle_window_still_asks_for_a_frame_often_enough_to_auto_save() {
+        let ctx = egui::Context::default();
+        let mut app = App::new_for_test();
+        // Nothing running: the idle case, which is the one that was broken.
+        assert!(!app.state.read().unwrap().running);
+
+        // The first frames of a fresh context repaint for their own reasons
+        // (the font atlas, the first layout), so the delay is only settled
+        // once the window has gone idle — which is the case that was broken.
+        let mut delay = Duration::ZERO;
+        for _ in 0..3 {
+            let mut out = ctx.run_ui(egui::RawInput::default(), |ui| app.frame(ui));
+            out.textures_delta.clear();
+            delay = out.viewport_output[&egui::ViewportId::ROOT].repaint_delay;
+        }
+        assert!(
+            delay <= eframe::App::auto_save_interval(&app),
+            "an idle window asked for its next frame in {delay:?}, which is \
+             longer than the auto-save interval; the settings would not be \
+             written until the window was closed"
+        );
+    }
+
+    /// While a scan runs the poll is the faster of the two, so the table keeps
+    /// updating and the save still lands.
+    #[test]
+    fn a_running_scan_asks_for_frames_faster_than_the_auto_save() {
+        let ctx = egui::Context::default();
+        let mut app = App::new_for_test();
+        app.state.write().unwrap().running = true;
+
+        let mut delay = Duration::ZERO;
+        for _ in 0..3 {
+            let mut out = ctx.run_ui(egui::RawInput::default(), |ui| app.frame(ui));
+            out.textures_delta.clear();
+            delay = out.viewport_output[&egui::ViewportId::ROOT].repaint_delay;
+        }
+        assert!(
+            delay < Duration::from_millis(500),
+            "a running scan must keep polling, but asked for {delay:?}"
+        );
+    }
+
+    /// The interval is one number in one place, so the repaint and the save
+    /// cannot drift apart.
+    #[test]
+    fn the_auto_save_interval_is_the_documented_thirty_seconds() {
+        let app = App::new_for_test();
+        assert_eq!(eframe::App::auto_save_interval(&app), AUTO_SAVE_INTERVAL);
+        assert_eq!(AUTO_SAVE_INTERVAL, Duration::from_secs(30));
     }
 
     #[test]
