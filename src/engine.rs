@@ -2,7 +2,7 @@
 //! shared state, so it can never block on I/O.
 
 use std::net::{IpAddr, Ipv4Addr};
-use std::sync::{Arc, RwLock};
+use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Duration, Instant};
 
 use surge_ping::{Client, Config, IcmpPacket, PingIdentifier, PingSequence};
@@ -10,13 +10,20 @@ use tokio::net::TcpStream;
 use tokio::sync::{Semaphore, watch};
 use tokio::task::JoinSet;
 
+use crate::mac;
 use crate::names::{Resolver, usable_name};
+use crate::vendors;
 
 /// Ports are probed in batches of this many per host, so a `1-65535` spec
 /// cannot spawn 65k tasks at once.
 const PORT_BATCH: usize = 32;
 /// Concurrent reverse lookups. DNS is slow and mostly one host at a time.
 const DNS_CONCURRENCY: usize = 16;
+/// How stale the neighbour table may be. Re-reading `/proc/net/arp` for every
+/// completed host would be quadratic on a /16; this caps it at a handful of
+/// reads a second, which is still fresh enough to see an entry our own probes
+/// just created.
+const ARP_REFRESH: Duration = Duration::from_millis(250);
 
 /// One probe is enough: this is a scanner, not a monitor.
 const PING_PAYLOAD: [u8; 32] = [0; 32];
@@ -49,6 +56,12 @@ pub struct HostRow {
     pub open_ports: Vec<u16>,
     pub latency_ms: Option<f32>,
     pub hostname: Option<String>,
+    /// Only visible for hosts on the same layer-2 segment; a routed host has
+    /// no neighbour entry, which is expected rather than an error.
+    pub mac: Option<[u8; 6]>,
+    /// Borrowed from the vendor table, which lives for the whole process, so
+    /// this costs one pointer per row instead of a copy of the name.
+    pub vendor: Option<&'static str>,
 }
 
 impl HostRow {
@@ -59,6 +72,8 @@ impl HostRow {
             open_ports: Vec::new(),
             latency_ms: None,
             hostname: None,
+            mac: None,
+            vendor: None,
         }
     }
 }
@@ -188,6 +203,28 @@ struct Ctx {
     ping: Option<Client>,
     /// The mDNS and NetBIOS sockets, likewise one pool per scan.
     resolver: Arc<Resolver>,
+    /// Shared so a /16 does not re-read the table once per host.
+    arp: Arc<Mutex<Arp>>,
+}
+
+/// The neighbour table, re-read no more often than `ARP_REFRESH`.
+///
+/// A plain `Mutex`, not an async one: the critical section is a hash lookup
+/// and, at most once per refresh window, a small read from procfs.
+#[derive(Default)]
+struct Arp {
+    table: std::collections::HashMap<Ipv4Addr, [u8; 6]>,
+    read_at: Option<Instant>,
+}
+
+impl Arp {
+    fn lookup(&mut self, ip: Ipv4Addr) -> Option<[u8; 6]> {
+        if self.read_at.is_none_or(|t| t.elapsed() >= ARP_REFRESH) {
+            self.table = mac::read_table();
+            self.read_at = Some(Instant::now());
+        }
+        self.table.get(&ip).copied()
+    }
 }
 
 fn cancelled(cancel: &Cancel) -> bool {
@@ -212,6 +249,7 @@ async fn run(
         cancel: cancel.clone(),
         ping,
         resolver: Arc::new(Resolver::new()),
+        arp: Arc::new(Mutex::new(Arp::default())),
     });
 
     let mut set: JoinSet<()> = JoinSet::new();
@@ -261,6 +299,7 @@ async fn scan_host(ctx: Arc<Ctx>, index: usize, ip: Ipv4Addr) {
         cancel,
         ping,
         resolver,
+        arp,
     } = ctx.as_ref();
     let mut latency = None;
 
@@ -328,12 +367,18 @@ async fn scan_host(ctx: Arc<Ctx>, index: usize, ip: Ipv4Addr) {
         open_ports.dedup();
     }
 
+    // The kernel learned the MAC from the very connections we just made, so
+    // this reads the neighbour table rather than probing anything itself.
+    let mac = arp.lock().unwrap().lookup(ip);
+
     {
         let mut st = state.write().unwrap();
         if let Some(row) = st.rows.get_mut(index) {
             row.status = if alive { Status::Alive } else { Status::Dead };
             row.open_ports = open_ports;
             row.latency_ms = latency;
+            row.mac = mac;
+            row.vendor = mac.as_ref().and_then(vendors::lookup);
         }
         st.done += 1;
         st.generation = st.generation.wrapping_add(1);

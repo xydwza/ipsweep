@@ -10,6 +10,7 @@ use egui_extras::{Column, TableBuilder};
 use tokio::sync::watch;
 
 use crate::engine::{self, HostRow, ScanConfig, ScanState, Status};
+use crate::mac;
 use crate::ports::{self, Preset};
 use crate::targets;
 
@@ -24,15 +25,19 @@ pub enum SortColumn {
     Ip,
     Hostname,
     Ports,
+    Mac,
+    Vendor,
     Latency,
 }
 
 impl SortColumn {
-    const ALL: [(SortColumn, &'static str); 5] = [
+    const ALL: [(SortColumn, &'static str); 7] = [
         (SortColumn::Status, "Status"),
         (SortColumn::Ip, "IP"),
         (SortColumn::Hostname, "Hostname"),
         (SortColumn::Ports, "Open ports"),
+        (SortColumn::Mac, "MAC"),
+        (SortColumn::Vendor, "Vendor"),
         (SortColumn::Latency, "Latency"),
     ];
 }
@@ -76,6 +81,19 @@ pub fn compare(col: SortColumn, dir: SortDir, a: &HostRow, b: &HostRow) -> Order
             .len()
             .cmp(&b.open_ports.len())
             .then_with(|| a.open_ports.first().cmp(&b.open_ports.first())),
+        SortColumn::Mac => match (a.mac, b.mac) {
+            (None, None) => Ordering::Equal,
+            (None, Some(_)) => return Ordering::Greater,
+            (Some(_), None) => return Ordering::Less,
+            // Fixed-width hex, so byte order is address order.
+            (Some(x), Some(y)) => x.cmp(&y),
+        },
+        SortColumn::Vendor => match (non_empty(a.vendor), non_empty(b.vendor)) {
+            (None, None) => Ordering::Equal,
+            (None, Some(_)) => return Ordering::Greater,
+            (Some(_), None) => return Ordering::Less,
+            (Some(x), Some(y)) => x.to_lowercase().cmp(&y.to_lowercase()),
+        },
         SortColumn::Latency => match (a.latency_ms, b.latency_ms) {
             (None, None) => Ordering::Equal,
             (None, Some(_)) => return Ordering::Greater,
@@ -379,8 +397,10 @@ impl App {
             .cell_layout(egui::Layout::left_to_right(egui::Align::Center))
             .column(Column::exact(70.0))
             .column(Column::exact(130.0))
-            .column(Column::initial(220.0).at_least(120.0).clip(true))
-            .column(Column::remainder().at_least(160.0).clip(true))
+            .column(Column::initial(190.0).at_least(110.0).clip(true))
+            .column(Column::remainder().at_least(110.0).clip(true))
+            .column(Column::exact(135.0))
+            .column(Column::initial(170.0).at_least(100.0).clip(true))
             .column(Column::exact(90.0))
             .header(22.0, |mut header| {
                 for (col, title) in SortColumn::ALL {
@@ -428,6 +448,12 @@ impl App {
                     });
                     row.col(|ui| {
                         ui.label(ports_text(&r.open_ports));
+                    });
+                    row.col(|ui| {
+                        ui.monospace(r.mac.as_ref().map(mac::text).unwrap_or_default());
+                    });
+                    row.col(|ui| {
+                        ui.label(r.vendor.unwrap_or(""));
                     });
                     row.col(|ui| match r.latency_ms {
                         Some(ms) => {
@@ -554,14 +580,16 @@ fn csv_field(s: &str) -> String {
 }
 
 fn to_csv(st: &ScanState) -> String {
-    let mut out = String::from("ip,alive,hostname,open_ports,latency_ms\n");
+    let mut out = String::from("ip,alive,hostname,open_ports,mac,vendor,latency_ms\n");
     for r in &st.rows {
         out.push_str(&format!(
-            "{},{},{},{},{}\n",
+            "{},{},{},{},{},{},{}\n",
             r.ip,
             r.status == Status::Alive,
             csv_field(r.hostname.as_deref().unwrap_or("")),
             csv_field(&ports_text(&r.open_ports)),
+            r.mac.as_ref().map(mac::text).unwrap_or_default(),
+            csv_field(r.vendor.unwrap_or("")),
             r.latency_ms.map(|m| format!("{m:.2}")).unwrap_or_default(),
         ));
     }
@@ -578,10 +606,12 @@ fn to_txt(st: &ScanState) -> String {
     );
     for r in &st.rows {
         out.push_str(&format!(
-            "{:<16} {:<6} {:<22} {:<8} {}\n",
+            "{:<16} {:<6} {:<22} {:<18} {:<24} {:<8} {}\n",
             r.ip,
             status_text(r.status),
             r.hostname.as_deref().unwrap_or(""),
+            r.mac.as_ref().map(mac::text).unwrap_or_default(),
+            r.vendor.unwrap_or(""),
             r.latency_ms
                 .map(|m| format!("{m:.1}ms"))
                 .unwrap_or_default(),
@@ -606,6 +636,8 @@ mod tests {
                     open_ports: vec![22, 80],
                     latency_ms: Some(0.25),
                     hostname: Some("localhost".to_string()),
+                    mac: Some([0x38, 0xf3, 0xab, 0xea, 0xad, 0x8d]),
+                    vendor: Some("MAGNA CARTA"),
                 },
                 HostRow {
                     ip: Ipv4Addr::new(127, 0, 0, 2),
@@ -613,6 +645,8 @@ mod tests {
                     open_ports: vec![],
                     latency_ms: None,
                     hostname: None,
+                    mac: None,
+                    vendor: None,
                 },
             ],
             ..Default::default()
@@ -625,9 +659,46 @@ mod tests {
     fn csv_has_a_header_and_one_line_per_host() {
         let csv = to_csv(&sample());
         let lines: Vec<&str> = csv.lines().collect();
-        assert_eq!(lines[0], "ip,alive,hostname,open_ports,latency_ms");
+        assert_eq!(
+            lines[0],
+            "ip,alive,hostname,open_ports,mac,vendor,latency_ms"
+        );
         assert_eq!(lines.len(), 3);
-        assert_eq!(lines[1], "127.0.0.1,true,localhost,\"22,80\",0.25");
+        assert_eq!(
+            lines[1],
+            "127.0.0.1,true,localhost,\"22,80\",38:f3:ab:ea:ad:8d,MAGNA CARTA,0.25"
+        );
+    }
+
+    #[test]
+    fn exports_include_the_mac_and_vendor() {
+        let st = sample();
+        let csv = to_csv(&st);
+        assert!(csv.contains("38:f3:ab:ea:ad:8d"), "{csv}");
+        assert!(csv.contains("MAGNA CARTA"), "{csv}");
+        // A host with no neighbour entry exports as empty, not as zeros.
+        assert!(csv.contains("127.0.0.2,false,,,,"), "{csv}");
+
+        let txt = to_txt(&st);
+        assert!(txt.contains("38:f3:ab:ea:ad:8d"), "{txt}");
+        assert!(txt.contains("MAGNA CARTA"), "{txt}");
+    }
+
+    #[test]
+    fn a_vendor_name_with_a_comma_is_quoted() {
+        let st = ScanState {
+            rows: vec![HostRow {
+                ip: Ipv4Addr::new(10, 0, 0, 1),
+                status: Status::Alive,
+                open_ports: vec![],
+                latency_ms: None,
+                hostname: None,
+                mac: Some([0x00, 0x11, 0x22, 0x33, 0x44, 0x55]),
+                vendor: Some("ACME, INC."),
+            }],
+            ..Default::default()
+        };
+        assert!(to_csv(&st).contains("\"ACME, INC.\""), "{}", to_csv(&st));
     }
 
     #[test]
@@ -670,7 +741,13 @@ mod tests {
             open_ports: ports.to_vec(),
             latency_ms: latency,
             hostname: hostname.map(str::to_string),
+            mac: None,
+            vendor: None,
         }
+    }
+
+    fn mac(s: &str) -> [u8; 6] {
+        crate::mac::parse_mac(s).unwrap()
     }
 
     fn ips(rows: &[HostRow], order: &[usize]) -> Vec<String> {
@@ -779,6 +856,52 @@ mod tests {
             rows[last].hostname.as_deref().is_none_or(str::is_empty),
             "an empty hostname must stay last when reversed"
         );
+    }
+
+    #[test]
+    fn empty_mac_and_vendor_sort_last_in_both_directions() {
+        let mut rows = vec![
+            row([10, 0, 0, 1], Status::Alive, &[], Some(1.0), None),
+            row([10, 0, 0, 2], Status::Alive, &[], Some(1.0), None),
+            row([10, 0, 0, 3], Status::Alive, &[], Some(1.0), None),
+        ];
+        rows[0].mac = Some(mac("38:f3:ab:ea:ad:8d"));
+        rows[1].mac = Some(mac("00:11:22:33:44:55"));
+        rows[2].mac = None;
+        rows[0].vendor = Some("MAGNA CARTA");
+        rows[1].vendor = Some("acme");
+        rows[2].vendor = None;
+
+        for col in [SortColumn::Mac, SortColumn::Vendor] {
+            for dir in [SortDir::Asc, SortDir::Desc] {
+                let order = build_order(&rows, Some((col, dir)), false);
+                let last = *order.last().unwrap();
+                assert_eq!(last, 2, "{col:?} {dir:?} did not pin the empty row last");
+            }
+        }
+
+        let asc = build_order(&rows, Some((SortColumn::Mac, SortDir::Asc)), false);
+        assert_eq!(ips(&rows, &asc)[..2], ["10.0.0.2", "10.0.0.1"]);
+        let desc = build_order(&rows, Some((SortColumn::Mac, SortDir::Desc)), false);
+        assert_eq!(ips(&rows, &desc)[..2], ["10.0.0.1", "10.0.0.2"]);
+
+        // Vendor is compared case-insensitively, like hostname.
+        let asc = build_order(&rows, Some((SortColumn::Vendor, SortDir::Asc)), false);
+        assert_eq!(ips(&rows, &asc)[..2], ["10.0.0.2", "10.0.0.1"]);
+    }
+
+    #[test]
+    fn macs_sort_by_address_not_by_text() {
+        let mut rows = vec![
+            row([10, 0, 0, 1], Status::Alive, &[], None, None),
+            row([10, 0, 0, 2], Status::Alive, &[], None, None),
+        ];
+        // 0x02 < 0x0a, but "02" and "0a" are one character either way, so a
+        // byte compare of the fixed-width hex is the same as a numeric one.
+        rows[0].mac = Some(mac("aa:bb:cc:00:00:0a"));
+        rows[1].mac = Some(mac("aa:bb:cc:00:00:02"));
+        let asc = build_order(&rows, Some((SortColumn::Mac, SortDir::Asc)), false);
+        assert_eq!(ips(&rows, &asc), ["10.0.0.2", "10.0.0.1"]);
     }
 
     #[test]

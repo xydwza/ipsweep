@@ -3,10 +3,12 @@
 
 mod app;
 mod engine;
+mod mac;
 mod names;
 mod port_lists;
 mod ports;
 mod targets;
+mod vendors;
 
 fn main() -> eframe::Result<()> {
     let options = eframe::NativeOptions {
