@@ -5,17 +5,28 @@ use std::net::{IpAddr, Ipv4Addr};
 use std::sync::{Arc, RwLock};
 use std::time::{Duration, Instant};
 
+use surge_ping::{Client, Config, IcmpPacket, PingIdentifier, PingSequence};
 use tokio::net::TcpStream;
 use tokio::sync::{Semaphore, watch};
 use tokio::task::JoinSet;
-
-use crate::ports::DISCOVERY_PORTS;
 
 /// Ports are probed in batches of this many per host, so a `1-65535` spec
 /// cannot spawn 65k tasks at once.
 const PORT_BATCH: usize = 32;
 /// Concurrent reverse lookups. DNS is slow and mostly one host at a time.
 const DNS_CONCURRENCY: usize = 16;
+
+/// One probe is enough: this is a scanner, not a monitor.
+const PING_PAYLOAD: [u8; 32] = [0; 32];
+/// Every concurrent pinger shares one socket, and surge-ping demultiplexes
+/// replies by (target address, identifier, sequence). The targets in flight
+/// are always distinct, so one constant identifier cannot collide.
+const PING_IDENT: PingIdentifier = PingIdentifier(0);
+/// ICMPv4 echo reply. surge-ping hands back every packet that matches the
+/// request, including the errors an intermediate router sends (time exceeded,
+/// destination unreachable), and those say nothing about the target being up.
+const ICMPV4_ECHO_REPLY: u8 = 0;
+const ICMPV6_ECHO_REPLY: u8 = 129;
 
 /// Cancellation flag shared by the UI and every scan task. A `watch` channel
 /// is race-free: a Stop pressed before a task starts awaiting is still seen,
@@ -60,6 +71,10 @@ pub struct ScanState {
     /// Bumped on every row write. The UI re-sorts only when this changes, so
     /// a running scan costs one sort per frame instead of one per result.
     pub generation: u64,
+    /// Set when the ICMP socket could not be opened, so this scan is running
+    /// TCP-only discovery. Surfaced in the UI: silently degrading would make
+    /// the results look wrong for no visible reason.
+    pub ping_unavailable: bool,
 }
 
 impl ScanState {
@@ -90,6 +105,8 @@ impl ScanState {
 pub struct ScanConfig {
     pub targets: Vec<Ipv4Addr>,
     pub ports: Vec<u16>,
+    /// Ports raced to decide a host is alive when ICMP did not answer.
+    pub discovery_ports: Vec<u16>,
     pub timeout: Duration,
     pub concurrency: usize,
 }
@@ -104,6 +121,23 @@ pub fn new_state(targets: &[Ipv4Addr]) -> ScanState {
         started: Some(Instant::now()),
         ended: None,
         generation: 0,
+        ping_unavailable: false,
+    }
+}
+
+/// Open the one ICMP socket this scan will use.
+///
+/// Unprivileged ping needs `net.ipv4.ping_group_range` to cover our group.
+/// Where it does not, or on a kernel that refuses the socket outright, this
+/// returns `None` and the scan quietly falls back to TCP discovery. Losing
+/// ping must never cost the user a scan.
+fn open_ping() -> Option<Client> {
+    match Client::new(&Config::default()) {
+        Ok(client) => Some(client),
+        Err(err) => {
+            eprintln!("ipsweep: ICMP unavailable, host discovery falls back to TCP only: {err}");
+            None
+        }
     }
 }
 
@@ -115,7 +149,25 @@ pub fn spawn(
     cancel: Cancel,
     cfg: ScanConfig,
 ) -> tokio::task::JoinHandle<()> {
-    rt.spawn(run(state, cancel, cfg))
+    rt.spawn(async move {
+        let ping = open_ping();
+        if ping.is_none() {
+            state.write().unwrap().ping_unavailable = true;
+        }
+        run(state, cancel, cfg, ping).await;
+    })
+}
+
+/// Test-only entry point that runs without an ICMP client, standing in for a
+/// machine where the socket could not be opened.
+#[cfg(test)]
+pub fn spawn_tcp_only(
+    rt: &tokio::runtime::Handle,
+    state: Arc<RwLock<ScanState>>,
+    cancel: Cancel,
+    cfg: ScanConfig,
+) -> tokio::task::JoinHandle<()> {
+    rt.spawn(run(state, cancel, cfg, None))
 }
 
 /// Everything the per-host tasks share. One allocation per scan, handed out
@@ -123,26 +175,38 @@ pub fn spawn(
 struct Ctx {
     state: Arc<RwLock<ScanState>>,
     ports: Vec<u16>,
+    discovery_ports: Vec<u16>,
     timeout: Duration,
     sem: Arc<Semaphore>,
     dns_sem: Arc<Semaphore>,
     cancel: Cancel,
+    /// One client per scan, shared by every host: it wraps a single socket and
+    /// a single receive task. A socket per host would be slower than the TCP
+    /// probe it replaces and would exhaust file descriptors on a /16.
+    ping: Option<Client>,
 }
 
 fn cancelled(cancel: &Cancel) -> bool {
     *cancel.borrow()
 }
 
-async fn run(state: Arc<RwLock<ScanState>>, mut cancel: Cancel, cfg: ScanConfig) {
+async fn run(
+    state: Arc<RwLock<ScanState>>,
+    mut cancel: Cancel,
+    cfg: ScanConfig,
+    ping: Option<Client>,
+) {
     let permits = cfg.concurrency.max(1);
     let total = cfg.targets.len();
     let ctx = Arc::new(Ctx {
         state: state.clone(),
         ports: cfg.ports,
+        discovery_ports: cfg.discovery_ports,
         timeout: cfg.timeout,
         sem: Arc::new(Semaphore::new(permits)),
         dns_sem: Arc::new(Semaphore::new(DNS_CONCURRENCY)),
         cancel: cancel.clone(),
+        ping,
     });
 
     let mut set: JoinSet<()> = JoinSet::new();
@@ -185,31 +249,50 @@ async fn scan_host(ctx: Arc<Ctx>, index: usize, ip: Ipv4Addr) {
     let Ctx {
         state,
         ports,
+        discovery_ports,
         timeout,
         sem,
         dns_sem,
         cancel,
+        ping,
     } = ctx.as_ref();
     let mut latency = None;
 
-    // Host discovery: race the probe ports, keep the first success.
-    let mut probes = JoinSet::new();
-    for &p in DISCOVERY_PORTS {
-        let sem = sem.clone();
-        let timeout = *timeout;
-        probes.spawn(async move {
-            let _permit = sem.acquire_owned().await.ok()?;
-            probe(ip, p, timeout).await
-        });
+    // ICMP echo first: one packet is far cheaper than connecting to a dozen
+    // ports. The permit keeps ICMP inside the same concurrency budget as the
+    // TCP probes, so adding ping does not raise the in-flight count.
+    if let Some(client) = ping {
+        let Ok(_permit) = sem.clone().acquire_owned().await else {
+            return;
+        };
+        latency = ping_once(client, ip, *timeout, cancel).await;
     }
-    while let Some(res) = probes.join_next().await {
-        if let Ok(Some(ms)) = res {
-            latency = Some(ms);
-            break;
+
+    // Stop pressed during the ping: leave the row pending, the scan is over.
+    if cancelled(cancel) {
+        return;
+    }
+
+    // Fall back to the TCP probe list when the ping went unanswered.
+    if latency.is_none() {
+        let mut probes = JoinSet::new();
+        for &p in discovery_ports {
+            let sem = sem.clone();
+            let timeout = *timeout;
+            probes.spawn(async move {
+                let _permit = sem.acquire_owned().await.ok()?;
+                probe(ip, p, timeout).await
+            });
         }
+        while let Some(res) = probes.join_next().await {
+            if let Ok(Some(ms)) = res {
+                latency = Some(ms);
+                break;
+            }
+        }
+        probes.abort_all();
+        while probes.join_next().await.is_some() {}
     }
-    probes.abort_all();
-    while probes.join_next().await.is_some() {}
 
     let alive = latency.is_some();
     let mut open_ports = Vec::new();
@@ -277,6 +360,35 @@ async fn resolve_hostname(
     st.generation = st.generation.wrapping_add(1);
 }
 
+/// One ICMP echo. `Some(rtt)` only for a genuine echo reply: an error packet
+/// from a router on the path proves nothing about the target.
+async fn ping_once(
+    client: &Client,
+    ip: Ipv4Addr,
+    timeout: Duration,
+    cancel: &Cancel,
+) -> Option<f32> {
+    let mut pinger = client.pinger(IpAddr::V4(ip), PING_IDENT).await;
+    pinger.timeout(timeout);
+    let started = Instant::now();
+    let mut cancel = cancel.clone();
+    let reply = tokio::select! {
+        reply = pinger.ping(PingSequence(0), &PING_PAYLOAD) => reply,
+        _ = cancel.changed() => return None,
+    };
+    match reply {
+        Ok((packet, _)) if is_echo_reply(&packet) => Some(started.elapsed().as_secs_f32() * 1000.0),
+        _ => None,
+    }
+}
+
+fn is_echo_reply(packet: &IcmpPacket) -> bool {
+    match packet {
+        IcmpPacket::V4(p) => p.get_icmp_type().0 == ICMPV4_ECHO_REPLY,
+        IcmpPacket::V6(p) => p.get_icmpv6_type().0 == ICMPV6_ECHO_REPLY,
+    }
+}
+
 async fn probe(ip: Ipv4Addr, port: u16, timeout: Duration) -> Option<f32> {
     let start = Instant::now();
     match tokio::time::timeout(timeout, TcpStream::connect((ip, port))).await {
@@ -288,20 +400,19 @@ async fn probe(ip: Ipv4Addr, port: u16, timeout: Duration) -> Option<f32> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::net::Ipv4Addr;
 
-    fn cfg(ports: Vec<u16>) -> ScanConfig {
+    fn cfg(ports: Vec<u16>, discovery: Vec<u16>) -> ScanConfig {
         ScanConfig {
             targets: vec![Ipv4Addr::LOCALHOST],
             ports,
+            discovery_ports: discovery,
             timeout: Duration::from_millis(500),
             concurrency: 32,
         }
     }
 
-    /// Loopback only, per the project's "never scan a real network" rule.
-    #[tokio::test]
-    async fn finds_an_open_loopback_port() {
+    /// A loopback listener that accepts everything, so a TCP probe connects.
+    async fn accepting_listener() -> u16 {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let port = listener.local_addr().unwrap().port();
         tokio::spawn(async move {
@@ -311,44 +422,146 @@ mod tests {
                 }
             }
         });
+        port
+    }
 
-        let state = Arc::new(RwLock::new(new_state(&[Ipv4Addr::LOCALHOST])));
+    /// A port nothing listens on. Bound then dropped.
+    fn dead_port() -> u16 {
+        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        l.local_addr().unwrap().port()
+    }
+
+    /// Run one scan to completion and hand back its first row.
+    async fn scan_first_row(cfg: ScanConfig, tcp_only: bool) -> HostRow {
+        let state = Arc::new(RwLock::new(new_state(&cfg.targets)));
         let (_tx, rx) = watch::channel(false);
-        let handle = spawn(
-            &tokio::runtime::Handle::current(),
-            state.clone(),
-            rx,
-            cfg(vec![port]),
-        );
+        let rt = tokio::runtime::Handle::current();
+        let handle = if tcp_only {
+            spawn_tcp_only(&rt, state.clone(), rx, cfg)
+        } else {
+            spawn(&rt, state.clone(), rx, cfg)
+        };
         handle.await.unwrap();
 
         let st = state.read().unwrap();
-        assert!(!st.running);
-        assert_eq!(st.done, 1);
-        assert_eq!(st.rows[0].status, Status::Alive);
-        assert!(st.rows[0].open_ports.contains(&port), "{:?}", st.rows[0]);
-        assert!(st.rows[0].latency_ms.is_some());
+        assert!(!st.running, "scan never reported itself finished");
+        assert_eq!(st.done, st.rows.len(), "scan did not finish every host");
+        st.rows[0].clone()
+    }
+
+    // ---- host discovery ----
+
+    /// Loopback only, per the project's "never scan a real network" rule.
+    #[tokio::test]
+    async fn finds_an_open_loopback_port() {
+        let port = accepting_listener().await;
+        let row = scan_first_row(cfg(vec![port], vec![port]), false).await;
+
+        assert_eq!(row.status, Status::Alive);
+        assert!(row.open_ports.contains(&port), "{row:?}");
+        assert!(row.latency_ms.is_some());
     }
 
     #[tokio::test]
     async fn closed_port_is_not_reported_open() {
-        // Bind then drop, to get a port nothing is listening on.
-        let port = {
-            let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-            l.local_addr().unwrap().port()
-        };
+        let port = dead_port();
         // 127.0.0.2 rather than .1: the loopback alias keeps us off the real
         // network while making the refused-connection path the common case.
         let target = Ipv4Addr::new(127, 0, 0, 2);
-        let state = Arc::new(RwLock::new(new_state(&[target])));
+        let row = scan_first_row(
+            ScanConfig {
+                targets: vec![target],
+                ports: vec![port],
+                discovery_ports: vec![port],
+                timeout: Duration::from_millis(500),
+                concurrency: 32,
+            },
+            false,
+        )
+        .await;
+
+        assert!(
+            !row.open_ports.contains(&port),
+            "closed port reported open: {row:?}"
+        );
+    }
+
+    /// Unprivileged ICMP needs `net.ipv4.ping_group_range` to cover our group.
+    /// Where it does not, the scanner degrades rather than fails, so there is
+    /// nothing to assert and the test steps aside.
+    #[tokio::test]
+    async fn unprivileged_ping_to_loopback_is_answered() {
+        let Some(client) = open_ping() else {
+            eprintln!("skipping: no unprivileged ICMP socket on this host");
+            return;
+        };
+        let (_tx, cancel) = watch::channel(false);
+        let rtt = ping_once(
+            &client,
+            Ipv4Addr::LOCALHOST,
+            Duration::from_secs(2),
+            &cancel,
+        )
+        .await;
+
+        let rtt = rtt.expect("loopback echo was not answered");
+        assert!((0.0..1000.0).contains(&rtt), "implausible rtt: {rtt}");
+    }
+
+    /// The whole point of the change: a host that answers a ping counts as
+    /// alive even when no TCP port is reachable. Both port lists are empty, so
+    /// the ping is the only thing that can produce a verdict.
+    #[tokio::test]
+    async fn icmp_alone_marks_a_host_alive() {
+        if open_ping().is_none() {
+            eprintln!("skipping: no unprivileged ICMP socket on this host");
+            return;
+        }
+        let with_icmp = scan_first_row(cfg(vec![], vec![]), false).await;
+        assert_eq!(with_icmp.status, Status::Alive, "{with_icmp:?}");
+        assert!(with_icmp.latency_ms.is_some());
+
+        // Same scan with the ICMP client removed: nothing can reach the host,
+        // so the difference is entirely the ping.
+        let without_icmp = scan_first_row(cfg(vec![], vec![]), true).await;
+        assert_eq!(without_icmp.status, Status::Dead, "{without_icmp:?}");
+    }
+
+    /// The fallback path: the ping went unanswered, but a TCP probe connects.
+    /// Loopback always answers ICMP, so "unanswered" is forced by scanning with
+    /// no ICMP client — the same `latency.is_none()` branch a timeout takes.
+    #[tokio::test]
+    async fn falls_back_to_tcp_when_the_ping_goes_unanswered() {
+        let port = accepting_listener().await;
+        let row = scan_first_row(cfg(vec![port], vec![port]), true).await;
+
+        assert_eq!(row.status, Status::Alive, "{row:?}");
+        assert!(row.open_ports.contains(&port));
+        assert!(
+            row.latency_ms.is_some(),
+            "the TCP probe supplies the latency"
+        );
+    }
+
+    /// Losing ICMP must not cost the scan: it has to finish, and reach the same
+    /// alive/dead verdicts the TCP probes reach on their own.
+    #[tokio::test]
+    async fn tcp_only_discovery_still_completes_and_matches_tcp_verdicts() {
+        let open_port = accepting_listener().await;
+        let live = Ipv4Addr::LOCALHOST;
+        // A different loopback address with nothing listening on that port.
+        let dead = Ipv4Addr::new(127, 0, 0, 2);
+
+        let state = Arc::new(RwLock::new(new_state(&[live, dead])));
         let (_tx, rx) = watch::channel(false);
-        let handle = spawn(
+        let handle = spawn_tcp_only(
             &tokio::runtime::Handle::current(),
             state.clone(),
             rx,
             ScanConfig {
-                targets: vec![target],
-                ports: vec![port],
+                targets: vec![live, dead],
+                ports: vec![open_port],
+                discovery_ports: vec![open_port],
                 timeout: Duration::from_millis(500),
                 concurrency: 32,
             },
@@ -356,25 +569,16 @@ mod tests {
         handle.await.unwrap();
 
         let st = state.read().unwrap();
-        assert_eq!(st.done, 1);
-        assert!(
-            !st.rows[0].open_ports.contains(&port),
-            "closed port reported open: {:?}",
-            st.rows[0]
-        );
+        assert!(!st.running);
+        assert_eq!(st.done, 2, "a scan without ICMP must still finish");
+        assert_eq!(st.rows[0].status, Status::Alive, "{:?}", st.rows[0]);
+        assert_eq!(st.rows[1].status, Status::Dead, "{:?}", st.rows[1]);
+        assert!(st.rows[1].open_ports.is_empty());
     }
 
     #[tokio::test]
     async fn cancel_stops_the_scan_early() {
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let port = listener.local_addr().unwrap().port();
-        tokio::spawn(async move {
-            loop {
-                if listener.accept().await.is_err() {
-                    break;
-                }
-            }
-        });
+        let port = accepting_listener().await;
 
         // Many targets, long timeout: without cancellation this would run for
         // far longer than the assertion below allows.
@@ -388,6 +592,7 @@ mod tests {
             ScanConfig {
                 targets,
                 ports: vec![port],
+                discovery_ports: vec![port],
                 timeout: Duration::from_secs(30),
                 concurrency: 4,
             },

@@ -188,6 +188,7 @@ impl App {
         Ok(ScanConfig {
             targets,
             ports,
+            discovery_ports: ports::DISCOVERY_PORTS.to_vec(),
             timeout: Duration::from_millis(self.timeout_ms.clamp(50, 60_000)),
             concurrency: self.concurrency.clamp(1, 4096),
         })
@@ -345,6 +346,18 @@ impl App {
                 "finished".to_string()
             };
             ui.label(summary);
+            if st.ping_unavailable {
+                ui.separator();
+                ui.colored_label(
+                    egui::Color32::from_rgb(220, 180, 110),
+                    "ICMP unavailable — TCP-only discovery",
+                )
+                .on_hover_text(
+                    "The ICMP socket could not be opened, usually because \
+                     net.ipv4.ping_group_range excludes your group. \
+                     Discovery fell back to TCP probes.",
+                );
+            }
         });
     }
 
