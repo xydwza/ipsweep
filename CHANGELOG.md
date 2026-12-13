@@ -7,6 +7,66 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.3.0] - 2026-12-13
+
+A usability release. Nothing about the scan itself changed; what changed is how
+much of the screen a person has to hold in their head — the glyphs that used to
+be missing, the address they had to type by hand, the blank cell that read as a
+broken database, and the settings they had to re-enter every launch.
+
+### Fixed
+
+- Sort arrows and the Start/Stop icons no longer render as missing-glyph boxes.
+  `▲` and `▼` exist only in the monospace face, so they showed as tofu in the
+  proportional table header. The sort marker is now a filled triangle, and the
+  Stop button a cross, both **painted** rather than typed, so no font decision
+  can break them. The non-ASCII that remains in the UI is limited to two
+  codepoints, both carried by every face in the family chain, and a test holds
+  the file to that list.
+
+### Added
+
+- **Interface picker** beside Targets. Lists the machine's IPv4 interfaces as
+  `wlan0  192.168.1.0/24`, the default route's interface first and marked;
+  choosing one fills the Targets field. The default route is found by reading
+  `/proc/net/route`, and the addresses by `getifaddrs` — no root, and no
+  shelling out to `ip`. On a first launch the default route's network is
+  prefilled, and typed input is never overwritten.
+- **Vendor column distinguishes four cases** instead of leaving a blank:
+  empty (no MAC at all), `randomized` (locally administered, so no registry can
+  name it), `unknown` (globally unique, prefix not in the table), and the vendor
+  name. The blank cell was being read as a broken database when it was in fact
+  three different answers. Only a real name sorts by name; the other three sort
+  last in both directions. The exports carry the same literal.
+- **A second neighbour-table read when a scan ends**, filling rows that still
+  have no MAC. A row can be written before the kernel records the neighbour the
+  scan's own probe created, which made a Vendor cell look like missing data when
+  the data was only late. One read per scan, never per row, and an existing MAC
+  is never overwritten.
+- **Search box.** Case-insensitive substring match across IP, hostname, MAC,
+  vendor, open ports and status, composing with the alive-only toggle and the
+  sort. It filters the table only: the exports still contain every host.
+- **Row context menu** (right-click): Copy IP, Copy MAC, Copy hostname, Open in
+  browser, Wake-on-LAN, and Scan only this host. Entries whose data is missing
+  are disabled rather than hidden, so the menu always has the same shape.
+- **Wake-on-LAN**, sending the magic packet to `255.255.255.255:9` and to the
+  host's own address from an unprivileged UDP socket. Enabled only when the row
+  has a MAC.
+- **Settings persist** between runs through eframe's storage: Targets, port
+  preset, custom port text, timeout, concurrency, alive-only, and the sort
+  column and direction. Results are deliberately not saved. The stored values
+  are clamped on load, because the file is plain text a user can edit.
+- **Hosts per second and a remaining-time estimate** in the progress bar. Both
+  appear only once at least one host has finished: a rate needs a measurement,
+  and a number invented from zero completed hosts would be a guess printed as a
+  fact. Nothing divides by zero at the start of a scan.
+
+### Changed
+
+- `eframe` now enables its `persistence` feature, and `serde` is a direct
+  dependency. Both were already in the tree underneath `persistence`, so the
+  build gains no new code — only a name for what was already there.
+
 ## [0.2.0] - 2026-12-13
 
 First public release. The name, the columns and the desktop integration are

@@ -25,6 +25,15 @@ Binary: `target/release/ipsweep`. Needs a GPU/software OpenGL context
    - a comma- or space-separated list of the above: `10.0.0.1, 10.0.0.0/30`
 
    Bad input is reported in the status line; it never panics.
+
+   Next to the field is an **interface picker**, so the usual target can be
+   chosen instead of typed. It lists this machine's IPv4 interfaces as
+   `wlan0  192.168.1.0/24`, with the one carrying the **default route first and
+   marked**; choosing one puts its network into the Targets field. The field
+   stays the source of truth — the picker is only a shortcut for typing the
+   CIDR, and it never overwrites text you are editing. On a first launch the
+   default route's network is prefilled for the same reason: the network you
+   are on is almost always the one you want.
 2. **Ports** — a preset (`common`, `top-100`, `top-1000`) or a custom spec:
    `22,80,443` or `1-1024`.
 3. **Timeout / Concurrency** — per-connection timeout in ms, and how many
@@ -32,10 +41,52 @@ Binary: `target/release/ipsweep`. Needs a GPU/software OpenGL context
 4. **Start / Stop** — Stop cancels promptly; it does not wait for the current
    scan to finish.
 5. **Sort / filter** — click a column header to sort ascending, again to
-   reverse, a third time to clear. Tick **Only alive** to hide dead hosts.
-   Both change the table only, so exports still contain every scanned host.
-6. **Export CSV / Export TXT** — writes `results.csv` / `results.txt` into the
+   reverse, a third time to clear. The marker beside the title is drawn, not
+   typed, so it can never appear as a missing-glyph box. Tick **Only alive** to
+   hide dead hosts.
+6. **Search** — a substring match, case-insensitive, across **IP, hostname,
+   MAC, vendor, open ports and status**, so a host can be found without knowing
+   which column holds the answer. It composes with **Only alive** and with the
+   sort. Like the sort and the alive-only toggle it changes the table only, so
+   exports still contain every scanned host.
+7. **Export CSV / Export TXT** — writes `results.csv` / `results.txt` into the
    current working directory. The status line shows the absolute path.
+
+While a scan runs, the progress bar shows the elapsed time, the **hosts per
+second** measured so far and the **time left** at that rate. Both appear only
+once at least one host has finished, because a rate needs a measurement — an
+estimate invented from zero completed hosts would be a guess printed as a fact.
+
+**Right-click a result row** for its context menu:
+
+| Entry | What it does |
+| --- | --- |
+| Copy IP | Puts the address on the clipboard. |
+| Copy MAC | The hardware address, when the row has one. |
+| Copy hostname | The resolved name, when the row has one. |
+| Open in browser | `http://<ip>` through `xdg-open`. |
+| Wake-on-LAN | Sends the magic packet to `255.255.255.255:9` **and** to the host's own address. Only enabled when the row has a MAC. |
+| Scan only this host | Replaces Targets with that one address. |
+
+An entry whose data is missing is **disabled, not hidden**: the menu keeps the
+same shape every time, so it is clear that Wake-on-LAN exists and why it is not
+available on this row.
+
+Wake-on-LAN is a plain UDP datagram from an unprivileged socket — no root, no
+raw sockets. It is sent twice because a sleeping machine does not answer ARP and
+so cannot be addressed by IP, and because some networks filter broadcast while a
+stale ARP entry still points at the right port. It only ever wakes a host you
+picked out of your own results.
+
+**Settings are remembered** between runs: Targets, the port preset, the custom
+port text, timeout, concurrency, the alive-only toggle, and the sort column and
+direction. They are stored by eframe under
+`~/.local/share/ipsweep/app.ron` — the same directory the vendor table is
+installed into. **Results are deliberately not saved** — a
+stale table that looks live is worse than an empty one, and the point of a scan
+is that its answer is current. The file is plain text, so it is treated as
+untrusted input: the timeout and concurrency are clamped to the ranges the
+widgets use, and a hand-edited zero cannot make every probe fail.
 
 The results table is virtualised: only visible rows are laid out, so a `/16`
 range scrolls without the UI stalling. Its columns are **Status, IP, Hostname,
@@ -116,6 +167,23 @@ first use, so a session that finds no MAC address never reads it at all; if the
 file is missing, the Vendor column simply stays empty and the scan is
 unaffected.
 
+**The Vendor column shows four distinct things**, and the distinction is the
+point — a blank cell that could mean any of them reads as "the database is
+broken":
+
+| Cell | Meaning |
+| --- | --- |
+| *(empty)* | The row has **no MAC at all**. The host is behind a router or has no neighbour entry yet. Normal, not an error. |
+| `randomized` | The MAC is **locally administered** (bit 1 of the first octet set), so no registry can ever name it. Phones and laptops set this to avoid tracking. |
+| `unknown` | The MAC is globally unique but its prefix is **not in the table**. A recently assigned block, or a table that predates the device. |
+| the vendor name | The table has an assignment for the prefix. |
+
+The empty and the `unknown` cases are what the layer-2 caveat above produces;
+`randomized` is what a privacy-preserving device produces. Only a real vendor
+name is sorted by name — the other three carry no name and sort last, in both
+directions, exactly like any other missing value. The exports contain the same
+literal string the table shows.
+
 The table holds three registries: MA-L (6 hex digits), MA-M (7) and MA-S (9).
 A MAC carries all twelve hex digits, so the longest assignment that the whole
 address falls inside wins. That matters: a sub-block covers a sixteenth or a
@@ -132,6 +200,14 @@ The script downloads the three IEEE CSVs, trims them, sorts them by prefix and
 rewrites `assets/mac-vendors.txt`. It is idempotent and prints the number of
 prefixes it wrote. The file is committed, so a normal build needs no network.
 
+**One more read when the scan ends.** The neighbour table is re-read once after
+the last host completes, and every row still without a MAC is filled from it. A
+row can be written before the kernel has recorded the neighbour entry the scan's
+own probe created — the 250 ms staleness cap makes that likely on a fast scan —
+so without this pass a Vendor cell would read as missing data when the data was
+only late. It happens once per scan, never per row, and a row that already has a
+MAC is never overwritten.
+
 **Layer-2 caveat.** A MAC address is only visible for a host on the **same
 layer-2 segment**. With a router in between, the entry in your neighbour table
 is the router's MAC, and hosts behind it have no entry at all. That is why the
@@ -141,7 +217,7 @@ router, and a host reached over a VPN or a tunnel has none.
 
 Locally administered addresses (the second-least-significant bit of the first
 octet set) have no IEEE assignment by design, so a device using a randomised
-MAC shows an address with no vendor.
+MAC shows `randomized` rather than a name.
 
 ## Install for the current user
 
@@ -173,7 +249,7 @@ The window's app id is `id.devzone.ipsweep`, to match the desktop file name.
 GNOME on Wayland matches a running window to its desktop entry by app id, so if
 the two disagree the icon appears in the menu but not on the window.
 
-## Limitations (v0.2.0)
+## Limitations (v0.3.0)
 
 Explicitly not implemented, by design:
 
@@ -184,10 +260,17 @@ Explicitly not implemented, by design:
 - No ICMP-based traceroute or TTL reporting. ICMP is used only for host
   discovery, and only for an echo reply; nothing else is read from the packet.
 - No plugins or "fetchers" (no TTL, no HTTP title, no SMB share enumeration).
-- No saved/favourite ranges, no profiles.
+- No saved/favourite ranges, no profiles. The interface picker is a shortcut
+  for typing a CIDR, not a stored list.
 - CSV and TXT export only. No XML.
 - No command runner.
 - One dark theme. Not configurable.
+- Wake-on-LAN sends the magic packet; it cannot confirm the host woke. There is
+  no "wake and wait" and no check that the port is forwarded.
+- The search box is a substring match over the table's own columns. No
+  wildcards, no regular expressions, no field-specific syntax.
+- No result history: results are not persisted, so closing the window discards
+  them.
 
 Other known limits:
 
@@ -217,8 +300,24 @@ Other known limits:
   column is empty for every routed target. Where a router is in the path, the
   address shown is the router's, not the host's.
 - The vendor table is a snapshot of the IEEE registry taken when
-  `tools/update-mac-vendors.sh` was last run. A recently assigned prefix, or a
-  device using a randomised locally-administered MAC, shows no vendor.
+  `tools/update-mac-vendors.sh` was last run. A recently assigned prefix shows
+  `unknown`, and a device using a randomised locally-administered MAC shows
+  `randomized` — neither is a failure of the table.
+- The interface picker reads the address list once at startup, so an interface
+  that comes up or goes down while the window is open is not picked up until a
+  restart.
+- Interface enumeration and the default route are read from `getifaddrs` and
+  `/proc/net/route`, which are Linux. On a system where neither can be read the
+  picker is empty and the Targets field starts blank; the scan itself is
+  unaffected.
+- "Open in browser" shells out to `xdg-open`. On a desktop without it, the
+  status line reports that the browser could not be started.
+- The hosts-per-second rate and the ETA are measured over the whole run, not
+  over a moving window, so they are a little pessimistic after a slow start and
+  never recover the estimate. They appear only after the first host finishes.
+- Settings are stored under `~/.local/share/ipsweep/app.ron`. They are not
+  portable between machines, and deleting the file resets them to the
+  first-launch defaults.
 
 ## Tests
 
@@ -231,6 +330,25 @@ port-spec parsing (list, range, invalid), plus CSV/TXT rendering. Name tests
 feed synthetic mDNS and NBSTAT packets, including compression pointers, a
 pointer loop and truncated replies. MAC tests feed synthetic neighbour tables,
 and vendor tests a synthetic registry. Engine tests use loopback only.
+
+Interface tests run against a synthetic `/proc/net/route` and a synthetic
+interface list — never this machine's real interfaces — and cover the default
+route being selected by metric, a withdrawn route being ignored, malformed lines
+being skipped, and network-address arithmetic for `/24`, `/8`, `/12`, `/32`,
+`/0` and an address already on the boundary. Glyph tests pin the triangle's
+apex and the cross's strokes, so a drawn sort marker or Stop button cannot
+silently change shape.
+
+Two tests guard the missing-glyph bug that v0.3.0 fixed: one asserts that every
+non-ASCII codepoint in `src/app.rs` is on a documented allow-list, each entry
+naming the bundled face that carries it; the other asserts that the characters
+which used to be typed (`U+25B2`, `U+25BC`, `U+25A0`) are gone. Search tests
+check a match in each column, case-insensitivity, composition with the
+alive-only toggle and the sort, and that a filter never changes an export.
+Settings tests round-trip through the same `set_value`/`get_value` pair eframe
+uses, and check that a hand-edited file is clamped. Rate and ETA are tested at
+the first moment, when nothing has finished yet.
+
 
 ## Licence
 
