@@ -27,9 +27,26 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   Export CSV and Export TXT still contain every scanned host.
 - `ScanState::generation`, bumped on every result write, so the UI can tell
   that the result set moved without diffing it.
+- ICMP echo host discovery, tried before the TCP probes and falling back to
+  them when the ping goes unanswered. One ping is far cheaper than connecting
+  to a dozen ports, so a scan of mostly dead hosts spends far less time waiting
+  on closed ports, and a host that answers a ping but exposes no TCP port now
+  counts as alive.
+
+  Unprivileged ICMP needs `net.ipv4.ping_group_range` to cover the user's
+  group. Where it does not, or where the kernel refuses the socket, the scan
+  logs once, says so in the status bar and continues with TCP-only discovery —
+  a scan never fails because ping is unavailable.
+
+  One ICMP client is created per scan and shared by every host, and the ping
+  takes a permit from the same concurrency budget as the TCP probes, so neither
+  the socket count nor the in-flight operation count grows.
 
 ### Notes
 
+- Host discovery is now ICMP first, TCP second. Only a genuine echo reply
+  counts as a ping answer: surge-ping also delivers ICMP errors from routers on
+  the path, and those say nothing about the target being up.
 - Sorting compares values, not text: IPs numerically, status by alive/dead,
   ports by count and then lowest port, latency numerically, hostnames
   case-insensitively. Rows with no value (no latency, no hostname) always sort

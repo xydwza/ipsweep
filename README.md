@@ -3,8 +3,9 @@
 A lightweight native-Rust TCP port scanner with a small egui desktop front end.
 Think "Angry IP Scanner, but pure Rust and cheap on CPU and RAM".
 
-Everything is TCP connect scanning, so it runs as a normal user: no root, no
-raw sockets, no ICMP.
+Ports are scanned with TCP connect, and host discovery adds an unprivileged
+ICMP echo, so it runs as a normal user: no root and no raw sockets. When the
+kernel will not hand out a ping socket, discovery falls back to TCP probes.
 
 ## Build
 
@@ -41,12 +42,27 @@ range scrolls without the UI stalling.
 
 ### How "alive" is decided
 
-There is no ping. Each host gets a TCP connect probe to a handful of common
-ports (80, 443, 22, 445, 3389, 8080, 21, 23, 25, 139, 8443, 5900). The first
-one that connects marks the host alive and supplies the latency; the rest are
-aborted. A host that refuses or times out on all of them is reported dead.
-A host can therefore be alive but show no open ports, if it listens on
-something outside the discovery set and outside the selected port list.
+Host discovery runs in two steps, cheapest first:
+
+1. **ICMP echo.** One ping is far cheaper than connecting to a dozen TCP ports,
+   so it goes first and one probe is enough — this is a scanner, not a monitor.
+   If the echo comes back, the host is alive and the round trip becomes the
+   latency. Only a real echo reply counts; an ICMP error from a router on the
+   path (time exceeded, destination unreachable) says nothing about the target.
+2. **TCP probes.** If the ping went unanswered, the host is probed on a handful
+   of common ports (80, 443, 22, 445, 3389, 8080, 21, 23, 25, 139, 8443, 5900).
+   The first one that connects marks the host alive and supplies the latency;
+   the rest are aborted.
+
+A host that answers neither is dead. A host can be alive and still show no open
+ports: it answered a ping but listens on nothing inside the selected port list.
+
+**ICMP needs no root here, but it can be unavailable.** Unprivileged ping relies
+on the kernel's `net.ipv4.ping_group_range`. On a system where that range
+excludes your group — or on a kernel that refuses the socket — the ping socket
+cannot be opened. ipsweep then logs once, disables ICMP for the whole scan, says
+so in the status bar, and runs TCP-only discovery. A scan never fails because
+ping is unavailable, which is what keeps the app root-free everywhere.
 
 Reverse DNS runs only for hosts that answered, capped at 16 concurrent
 lookups, and never on the UI thread.
@@ -57,7 +73,8 @@ Explicitly not implemented, by design:
 
 - No MAC address or vendor lookup, and no ARP.
 - No UDP scanning.
-- No ICMP ping. Host discovery is TCP-only.
+- No ICMP-based traceroute or TTL reporting. ICMP is used only for host
+  discovery, and only for an echo reply; nothing else is read from the packet.
 - No plugins or "fetchers" (no NetBIOS name, no TTL, no HTTP title).
 - No saved/favourite ranges, no profiles.
 - CSV and TXT export only. No XML.
@@ -72,8 +89,12 @@ Other known limits:
 - Parsed targets are sorted and de-duplicated, so the input order is not kept.
 - Export writes to a fixed filename in the current directory; there is no
   file picker.
-- A "dead" verdict is a TCP-only verdict. A host that silently drops SYN
-  packets and exposes no probed port will be reported dead.
+- "Dead" means the host answered neither an ICMP echo nor any TCP probe. A
+  host that drops both, or sits behind a filter that drops both, is reported
+  dead.
+- Unprivileged ICMP depends on `net.ipv4.ping_group_range`. Where it excludes
+  your group, discovery is TCP-only and a host that answers pings but no TCP
+  probe is reported dead. The status bar says when this happened.
 
 ## Tests
 
