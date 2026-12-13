@@ -18,6 +18,14 @@ eframe = { version = "0.38", default-features = false, features = [
 egui = "0.38"
 egui_extras = { version = "0.38", default-features = false }
 
+# Not used directly. Enables winit's Adwaita client-side decorations; without
+# it winit falls back to drawing a filled square as the close button, because
+# eframe depends on winit with default features off and GNOME's mutter does not
+# offer server-side decorations. Cargo unifies features, so naming the crate
+# here is enough to switch winit over to `AdwaitaFrame`. Pinned to the version
+# already in the lock file so the same crate is the one that gets unified.
+winit = { version = "0.30.13", features = ["wayland-csd-adwaita"] }
+
 # The persisted settings, through eframe's `get_value`/`set_value`. Both serde
 # and ron are already in the tree under eframe's `persistence` feature, so this
 # adds no build to the dependency graph — only a name for what is already
