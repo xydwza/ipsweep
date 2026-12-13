@@ -153,16 +153,16 @@ mod tests {
 
     const SAMPLE: &str = "\
 000000\tXEROX CORPORATION
-38F3AB\tMAGNA CARTA
-38F3AB1\tSub Block Ltd
-38F3AB123\tDeeper Block Ltd
+00005E\tMAGNA CARTA
+00005E1\tSub Block Ltd
+00005E123\tDeeper Block Ltd
 AABBCC\tSOMEBODY ELSE
 ";
 
     #[test]
     fn a_known_prefix_resolves() {
         let t = table(SAMPLE);
-        assert_eq!(t.lookup(&mac("38:f3:ab:ea:ad:8d")), Some("MAGNA CARTA"));
+        assert_eq!(t.lookup(&mac("00:00:5e:00:53:01")), Some("MAGNA CARTA"));
         assert_eq!(
             t.lookup(&mac("00:00:00:11:22:33")),
             Some("XEROX CORPORATION")
@@ -176,14 +176,14 @@ AABBCC\tSOMEBODY ELSE
         // assignment, so the MAC's remaining digits decide which one applies.
         let t = table(SAMPLE);
         assert_eq!(
-            t.lookup(&mac("38:f3:ab:12:34:56")),
+            t.lookup(&mac("00:00:5e:12:34:56")),
             Some("Deeper Block Ltd")
         );
-        assert_eq!(t.lookup(&mac("38:f3:ab:1a:00:00")), Some("Sub Block Ltd"));
-        assert_eq!(t.lookup(&mac("38:f3:ab:00:00:00")), Some("MAGNA CARTA"));
+        assert_eq!(t.lookup(&mac("00:00:5e:1a:00:00")), Some("Sub Block Ltd"));
+        assert_eq!(t.lookup(&mac("00:00:5e:00:00:00")), Some("MAGNA CARTA"));
         // A neighbour in the same MA-L block must not inherit a sub-block
         // assignment that covers only part of it.
-        assert_eq!(t.lookup(&mac("38:f3:ab:20:00:00")), Some("MAGNA CARTA"));
+        assert_eq!(t.lookup(&mac("00:00:5e:20:00:00")), Some("MAGNA CARTA"));
     }
 
     #[test]
@@ -191,8 +191,8 @@ AABBCC\tSOMEBODY ELSE
         let t = table(SAMPLE);
         assert_eq!(t.lookup(&mac("de:ad:be:ef:00:01")), None);
         // Just past the end of a prefix run, and just before its start.
-        assert_eq!(t.lookup(&mac("38:f3:ac:00:00:01")), None);
-        assert_eq!(t.lookup(&mac("38:f3:aa:00:00:01")), None);
+        assert_eq!(t.lookup(&mac("00:00:5f:00:00:01")), None);
+        assert_eq!(t.lookup(&mac("00:00:5d:00:00:01")), None);
     }
 
     #[test]
@@ -200,13 +200,13 @@ AABBCC\tSOMEBODY ELSE
         let t = table(
             "38F3A\tTOO SHORT\n\
              ZZZZZZ\tNOT HEX\n\
-             38f3ab\tLOWERCASE\n\
-             38F3ABCD\tTEN DIGITS\n\
-             38F3AB\t\n\
-             38F3AB\tGOOD\n",
+             00005e\tLOWERCASE\n\
+             00005ECD\tTEN DIGITS\n\
+             00005E\t\n\
+             00005E\tGOOD\n",
         );
         assert_eq!(t.starts.len(), 1, "only the well-formed line is indexed");
-        assert_eq!(t.lookup(&mac("38:f3:ab:00:00:01")), Some("GOOD"));
+        assert_eq!(t.lookup(&mac("00:00:5e:00:00:01")), Some("GOOD"));
     }
 
     #[test]
@@ -221,7 +221,7 @@ AABBCC\tSOMEBODY ELSE
 
         // An empty table behaves the same way.
         let t = table("");
-        assert_eq!(t.lookup(&mac("38:f3:ab:00:00:01")), None);
+        assert_eq!(t.lookup(&mac("00:00:5e:00:00:01")), None);
         assert_eq!(t.starts.len(), 0);
     }
 

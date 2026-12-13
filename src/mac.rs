@@ -72,11 +72,11 @@ mod tests {
     #[test]
     fn a_resolved_entry_yields_its_mac() {
         let table = parse_table(&format!(
-            "{HEADER}192.168.1.254    0x1         0x2         38:f3:ab:ea:ad:8d     *        eth0\n"
+            "{HEADER}192.168.1.254    0x1         0x2         00:00:5e:00:53:01     *        eth0\n"
         ));
         assert_eq!(
             table.get(&Ipv4Addr::new(192, 168, 1, 254)),
-            Some(&[0x38, 0xf3, 0xab, 0xea, 0xad, 0x8d])
+            Some(&[0x00, 0x00, 0x5e, 0x00, 0x53, 0x01])
         );
     }
 
@@ -99,8 +99,8 @@ mod tests {
              not an arp line\n\
              \n\
              192.168.1.1      0x1         0x2         zz:zz:zz:zz:zz:zz     *        eth0\n\
-             192.168.1.2      0x1         0x2         38:f3:ab:ea:ad        *        eth0\n\
-             192.168.1.3      0x1         0x2         38:f3:ab:ea:ad:8d:00  *        eth0\n\
+             192.168.1.2      0x1         0x2         00:00:5e:00:53        *        eth0\n\
+             192.168.1.3      0x1         0x2         00:00:5e:00:53:01:00  *        eth0\n\
              192.168.1.9      0x1         0x2         aa:bb:cc:dd:ee:ff     *        eth0\n"
         ));
         assert_eq!(table.len(), 1, "only the well-formed row counts");
@@ -115,8 +115,8 @@ mod tests {
     #[test]
     fn macs_render_lowercase() {
         assert_eq!(
-            text(&[0x38, 0xf3, 0xab, 0xea, 0xad, 0x8d]),
-            "38:f3:ab:ea:ad:8d"
+            text(&[0x00, 0x00, 0x5e, 0x00, 0x53, 0x01]),
+            "00:00:5e:00:53:01"
         );
     }
 }
