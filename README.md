@@ -81,8 +81,8 @@ picked out of your own results.
 **Settings are remembered** between runs: Targets, the port preset, the custom
 port text, timeout, concurrency, the alive-only toggle, and the sort column and
 direction. eframe writes them to `~/.local/share/id.devzone.ipsweep/app.ron` —
-that directory comes from the application id, `id.devzone.ipsweep`, so it is
-not the `~/.local/share/ipsweep/` the vendor table is installed into. The file
+that directory comes from the application id, `id.devzone.ipsweep`, and it is
+the only thing this program keeps outside the binary. The file
 is written every 30 seconds and on a clean close; an idle window keeps asking
 for a frame so that the periodic write actually happens, rather than only
 landing if you close the window properly.
@@ -165,12 +165,12 @@ because re-reading it per host would be quadratic on the `/16` this scanner is
 meant to handle.
 
 **Vendor.** Looked up in `assets/mac-vendors.txt`, a copy of the IEEE OUI
-registry that ships with the program. The application reads it from disk and
+registry that is **compiled into the binary**. There is no file to install and
+no path to get wrong: the table cannot go missing, and the application
 **never makes a network request** to resolve a vendor — a scanner is most
 useful on exactly the networks that have no internet. The table is parsed on
-first use, so a session that finds no MAC address never reads it at all; if the
-file is missing, the Vendor column simply stays empty and the scan is
-unaffected.
+first use, so a session that finds no MAC address never parses it at all. The
+cost is size: it is 1.7M of text inside the executable.
 
 **The Vendor column shows four distinct things**, and the distinction is the
 point — a blank cell that could mean any of them reads as "the database is
@@ -233,7 +233,6 @@ cargo build --release
 install -Dm755 target/release/ipsweep ~/.local/bin/ipsweep
 install -Dm644 id.devzone.ipsweep.desktop ~/.local/share/applications/id.devzone.ipsweep.desktop
 install -Dm644 assets/ipsweep.svg ~/.local/share/icons/hicolor/scalable/apps/ipsweep.svg
-install -Dm644 assets/mac-vendors.txt ~/.local/share/ipsweep/mac-vendors.txt
 update-desktop-database ~/.local/share/applications 2>/dev/null || true
 gtk-update-icon-cache -f -t ~/.local/share/icons/hicolor 2>/dev/null || true
 ```
@@ -244,11 +243,10 @@ portable and keeps a home directory out of a published repository. `~/.local/bin
 is the usual choice; check it is on your `PATH` (`echo "$PATH"`), and if it is
 not, add it in your shell profile or install somewhere that already is.
 
-The vendor table goes under `~/.local/share/ipsweep/`, which the program looks
-for beside the binary's prefix. It is also found at `assets/mac-vendors.txt`
-when running from a checkout, and at `/usr/share/ipsweep/mac-vendors.txt` for a
-system-wide install. If none of them exists, the Vendor column stays empty and
-everything else works.
+The vendor table is compiled into the binary, so there is nothing else to
+install and no data directory to create. `assets/mac-vendors.txt` is a build
+input: the only reason to touch it is `tools/update-mac-vendors.sh`, and doing
+so means rebuilding.
 
 The window's app id is `id.devzone.ipsweep`, to match the desktop file name.
 GNOME on Wayland matches a running window to its desktop entry by app id, so if

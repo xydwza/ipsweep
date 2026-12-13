@@ -1,19 +1,31 @@
 //! MAC vendor lookup from the bundled IEEE OUI table.
 //!
-//! The table is committed at `assets/mac-vendors.txt` and read from disk at
-//! runtime — never fetched. A port scanner is most useful on the networks where
-//! there is no internet to fetch anything from.
+//! The table is compiled into the binary from `assets/mac-vendors.txt` — never
+//! fetched, never read from disk. It used to be looked for at a list of paths
+//! beside the executable, and the vendor column came up empty for every host
+//! whenever none of them existed, which is every installed copy launched from a
+//! desktop entry. A file the program carries cannot go missing.
+//!
+//! The cost is size: the table is 1.7M of text in the executable. It is worth
+//! it, because a port scanner is most useful on the networks where there is no
+//! internet to fetch anything from.
 
-use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 
 /// Parsed on first use, not at startup: a user who never scans never pays for
-/// the table, and a scan that finds no MAC address never reads the file.
-static TABLE: OnceLock<Option<Vendors>> = OnceLock::new();
+/// the table, and a scan that finds no MAC address never parses it.
+static TABLE: OnceLock<Vendors> = OnceLock::new();
 
 /// The organisation that owns `mac`, if the table has an assignment for it.
 pub fn lookup(mac: &[u8; 6]) -> Option<&'static str> {
-    TABLE.get_or_init(Vendors::load).as_ref()?.lookup(mac)
+    TABLE.get_or_init(load).lookup(mac)
+}
+
+/// The bundled table. `parse` takes a `&'static str`, which is what lets the
+/// parsed index borrow straight out of the executable's read-only data instead
+/// of copying 54753 names into `String`s.
+fn load() -> Vendors {
+    Vendors::parse(include_str!("../assets/mac-vendors.txt"))
 }
 
 /// Shown when there is a MAC but no owner to name, because the address is
@@ -74,24 +86,6 @@ struct Vendors {
 }
 
 impl Vendors {
-    /// Read the table from the first place it exists. A missing file is not an
-    /// error: the vendor column just stays empty, and the scan is unaffected.
-    fn load() -> Option<Vendors> {
-        Vendors::load_from(&candidates())
-    }
-
-    fn load_from(paths: &[PathBuf]) -> Option<Vendors> {
-        for path in paths {
-            match std::fs::read_to_string(path) {
-                Ok(text) => return Some(Vendors::parse(text.leak())),
-                Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
-                Err(e) => eprintln!("ipsweep: cannot read {}: {e}", path.display()),
-            }
-        }
-        eprintln!("ipsweep: no MAC vendor table found, the vendor column stays empty");
-        None
-    }
-
     fn parse(text: &'static str) -> Vendors {
         let mut starts = Vec::new();
         let mut off = 0usize;
@@ -164,24 +158,6 @@ fn usable(line: &str) -> bool {
         }
         None => false,
     }
-}
-
-/// Where the table lives, most specific first. The install step puts it under
-/// `share/ipsweep` beside the binary's prefix, and a checkout has it in
-/// `assets/`.
-fn candidates() -> Vec<PathBuf> {
-    let mut out = Vec::new();
-    if let Ok(exe) = std::env::current_exe()
-        && let Some(dir) = exe.parent()
-    {
-        if let Some(prefix) = dir.parent() {
-            out.push(prefix.join("share/ipsweep/mac-vendors.txt"));
-        }
-        out.push(dir.join("mac-vendors.txt"));
-    }
-    out.push(Path::new("assets/mac-vendors.txt").to_path_buf());
-    out.push(Path::new("/usr/share/ipsweep/mac-vendors.txt").to_path_buf());
-    out
 }
 
 #[cfg(test)]
@@ -315,25 +291,51 @@ AABBCC\tSOMEBODY ELSE
     }
 
     #[test]
-    fn a_missing_table_file_is_tolerated() {
-        // Every candidate missing: loading fails, and every lookup answers
-        // "no vendor" rather than panicking.
-        let missing = [
-            PathBuf::from("/nonexistent/ipsweep/mac-vendors.txt"),
-            PathBuf::from("/nonexistent/ipsweep/other.txt"),
-        ];
-        assert!(Vendors::load_from(&missing).is_none());
-
-        // An empty table behaves the same way.
+    fn an_empty_table_looks_up_nothing() {
         let t = table("");
         assert_eq!(t.lookup(&mac("00:00:5e:00:00:01")), None);
         assert_eq!(t.starts.len(), 0);
     }
 
+    // ---- the table that ships in the binary ----
+
+    /// The regression this whole module exists to prevent. The table used to be
+    /// read from a list of paths beside the executable; none of them existed on
+    /// an installed copy launched from a desktop entry, so the column showed
+    /// `unknown` for every host on the network. It is compiled in now, and this
+    /// is what proves the build really carries it: a real prefix from the real
+    /// file has to resolve.
     #[test]
-    fn every_candidate_is_an_absolute_path_or_a_checkout_relative_one() {
-        let list = candidates();
-        assert!(list.len() >= 2);
-        assert!(list.iter().any(|p| p.ends_with("assets/mac-vendors.txt")));
+    fn the_table_compiled_into_the_binary_resolves_a_known_prefix() {
+        // A Samsung MA-L assignment, straight out of the table.
+        assert_eq!(
+            lookup(&mac("00:00:f0:11:22:33")),
+            Some("Samsung Electronics Co.,Ltd")
+        );
+        // And an Espressif one, so the test is not tied to one row.
+        assert_eq!(lookup(&mac("00:4b:12:00:00:01")), Some("Espressif Inc."));
+        // A locally administered address has no owner, whatever the table says.
+        assert_eq!(lookup(&mac("02:00:00:00:00:01")), None);
+    }
+
+    /// The table is not a stub: it is the whole committed file, and it is
+    /// sorted, which is what the search relies on.
+    #[test]
+    fn the_embedded_table_is_the_whole_sorted_file() {
+        let t = load();
+        assert!(
+            t.starts.len() > 50_000,
+            "only {} usable lines are compiled in; the table looks truncated",
+            t.starts.len()
+        );
+        // Every prefix is >= the one before it, or `partition_point` would
+        // find the wrong place to start.
+        let prefixes: Vec<&str> = (0..t.starts.len())
+            .map(|i| t.prefix_at(t.starts[i] as usize))
+            .collect();
+        assert!(
+            prefixes.windows(2).all(|w| w[0] <= w[1]),
+            "the embedded table is not sorted by prefix"
+        );
     }
 }
