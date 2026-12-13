@@ -1,0 +1,6 @@
+# Pin the channel so contributors and CI compile with the same toolchain this
+# project is developed against (rustc 1.99.1 at the time of writing).
+[toolchain]
+channel = "stable"
+components = ["rustfmt", "clippy"]
+profile = "minimal"
