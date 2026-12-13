@@ -11,6 +11,7 @@ mod port_lists;
 mod ports;
 mod targets;
 mod vendors;
+mod wol;
 
 fn main() -> eframe::Result<()> {
     let options = eframe::NativeOptions {
